@@ -1,0 +1,986 @@
+"""PaddleOCR-VL runtime driver for the ocr-ir/1 adapter.
+
+Only this module imports ``paddleocr`` / ``paddlex`` (lazily, inside
+``run_pipeline``).  Everything else in the package is pure python.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .adapter import (
+    DEFAULT_BACKEND,
+    PageResult,
+    PostprocessInfo,
+    build_ir,
+    sha256_file,
+    unwrap_result,
+    write_outputs,
+)
+from .mapping import default_capabilities
+from .normalize import to_int_bbox
+
+PDF_SUFFIXES = {".pdf"}
+TABLE_CROP_PAD = 8
+
+DEFAULT_MODELS = {
+    "layout_detection": "PP-DocLayoutV4",
+    "vl_recognition": "PaddleOCR-VL-1.8-0.9B",
+}
+
+
+# ---------------------------------------------------------------------------
+# page selection / rendering
+# ---------------------------------------------------------------------------
+def parse_pages_arg(spec: Optional[str], total_pages: Optional[int] = None) -> List[int]:
+    """Parse a 1-based page selection like ``"1-3,5"`` into 0-based indices.
+
+    Returns ``[]`` when ``spec`` is empty/None (caller treats that as "all").
+    Raises ``ValueError`` on malformed input or out-of-range pages.
+    """
+    if spec is None:
+        return []
+    spec = str(spec).strip()
+    if not spec:
+        return []
+    indices: List[int] = []
+    seen = set()
+    for token in spec.replace(" ", "").split(","):
+        if not token:
+            raise ValueError(f"invalid --pages token in {spec!r}")
+        if "-" in token:
+            parts = token.split("-")
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                raise ValueError(f"invalid --pages range {token!r}")
+            a, b = int(parts[0]), int(parts[1])
+            if a < 1 or b < a:
+                raise ValueError(f"invalid --pages range {token!r}")
+            rng = range(a, b + 1)
+        else:
+            if not token.isdigit():
+                raise ValueError(f"invalid --pages value {token!r}")
+            n = int(token)
+            if n < 1:
+                raise ValueError(f"--pages is 1-based; got {n}")
+            rng = range(n, n + 1)
+        for n in rng:
+            if total_pages is not None and n > total_pages:
+                raise ValueError(
+                    f"page {n} out of range (document has {total_pages} pages)"
+                )
+            idx = n - 1
+            if idx not in seen:
+                seen.add(idx)
+                indices.append(idx)
+    return indices
+
+
+def _pdf_page_count(path: Path) -> int:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
+def render_input_pages(
+    input_path: Path,
+    output_dir: Path,
+    page_indices: Optional[List[int]] = None,
+    dpi: int = 200,
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Render the selected pages of ``input_path`` to ``<output_dir>/pages/``.
+
+    Returns ``(total_page_count, [page_info, ...])`` where each page_info has
+    ``index``, ``width``, ``height``, ``image`` (relative), ``image_abs``.
+    For non-PDF inputs the image itself is copied as ``pages/page_0.png``.
+    """
+    input_path = Path(input_path)
+    pages_dir = Path(output_dir) / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    if input_path.suffix.lower() in PDF_SUFFIXES:
+        import pypdfium2 as pdfium
+
+        pdf = pdfium.PdfDocument(str(input_path))
+        try:
+            total = len(pdf)
+            if page_indices is None:
+                page_indices = list(range(total))
+            infos: List[Dict[str, Any]] = []
+            scale = float(dpi) / 72.0
+            for idx in page_indices:
+                if idx < 0 or idx >= total:
+                    raise ValueError(
+                        f"page index {idx} out of range (document has {total} pages)"
+                    )
+                page = pdf[idx]
+                try:
+                    bitmap = page.render(scale=scale)
+                    try:
+                        pil_img = bitmap.to_pil().convert("RGB")
+                    finally:
+                        close = getattr(bitmap, "close", None)
+                        if callable(close):
+                            close()
+                finally:
+                    close_page = getattr(page, "close", None)
+                    if callable(close_page):
+                        close_page()
+                rel = f"pages/page_{idx}.png"
+                abs_path = pages_dir / f"page_{idx}.png"
+                pil_img.save(abs_path, format="PNG")
+                infos.append(
+                    {
+                        "index": idx,
+                        "width": int(pil_img.width),
+                        "height": int(pil_img.height),
+                        "image": rel,
+                        "image_abs": abs_path,
+                    }
+                )
+            return total, infos
+        finally:
+            pdf.close()
+
+    # Single-image input
+    from PIL import Image
+
+    with Image.open(input_path) as im:
+        im = im.convert("RGB")
+        abs_path = pages_dir / "page_0.png"
+        im.save(abs_path, format="PNG")
+        info = {
+            "index": 0,
+            "width": int(im.width),
+            "height": int(im.height),
+            "image": "pages/page_0.png",
+            "image_abs": abs_path,
+        }
+    return 1, [info]
+
+
+# ---------------------------------------------------------------------------
+# json helpers (numpy-safe)
+# ---------------------------------------------------------------------------
+def to_jsonable(obj: Any) -> Any:
+    """Convert numpy arrays / scalars (and nested containers) to JSON types."""
+    if obj is None or isinstance(obj, (str, bool, int, float)):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [to_jsonable(v) for v in obj]
+    # numpy / paddle scalar or array
+    tolist = getattr(obj, "tolist", None)
+    if callable(tolist):
+        try:
+            return to_jsonable(tolist())
+        except Exception:
+            pass
+    item = getattr(obj, "item", None)
+    if callable(item):
+        try:
+            return to_jsonable(item())
+        except Exception:
+            pass
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    return str(obj)
+
+
+def _result_json(res: Any) -> Dict[str, Any]:
+    j = getattr(res, "json", None)
+    if callable(j):
+        j = j()
+    return to_jsonable(j) if j is not None else {}
+
+
+def _result_markdown(res: Any, input_path: Optional[str] = None) -> Optional[str]:
+    """Extract markdown text from a PaddleOCRVLResult.
+
+    ``res.markdown`` is a dict like
+    ``{"markdown_texts": {input_path: "..."}, "markdown_images": {...}, ...}``
+    (newer paddlex); older shapes used a single ``markdown_text`` key.
+    """
+    md = getattr(res, "markdown", None)
+    if callable(md):
+        md = md()
+    if md is None:
+        return None
+    if isinstance(md, str):
+        return md
+    if isinstance(md, dict):
+        texts = md.get("markdown_texts")
+        if isinstance(texts, str):
+            return texts
+        if isinstance(texts, dict):
+            if input_path and input_path in texts:
+                val = texts[input_path]
+                return val if isinstance(val, str) else None
+            for val in texts.values():
+                if isinstance(val, str):
+                    return val
+            return None
+        text = md.get("markdown_text")
+        return text if isinstance(text, str) else None
+    return None
+
+
+def _extract_merged_tables(pp_jsons: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Derive cross-page table merge flags from restructure_pages() results.
+
+    PaddleX marks cross-page merged tables with ``global_block_id`` /
+    ``global_group_id``: the continuation block has empty content and a
+    ``global_group_id`` pointing at the first table's ``global_block_id``.
+    Returns entries keyed by page + integer bbox so the adapter can match
+    them to the original single-page table blocks.
+    """
+    pages_blocks: List[Tuple[int, List[Dict[str, Any]]]] = []
+    gid_map: Dict[Any, Tuple[int, Any]] = {}
+    for pi, raw in enumerate(pp_jsons):
+        inner = raw.get("res", raw) if isinstance(raw, dict) else {}
+        idx = inner.get("page_index")
+        if not isinstance(idx, int):
+            idx = pi
+        prl = inner.get("parsing_res_list")
+        if not isinstance(prl, list):
+            prl = []
+        pages_blocks.append((idx, prl))
+        for bi, b in enumerate(prl):
+            if not isinstance(b, dict):
+                continue
+            gid = b.get("global_block_id")
+            if gid is not None:
+                bbox = b.get("block_bbox")
+                bbox_key = None
+                if bbox is not None and len(bbox) == 4:
+                    try:
+                        bbox_key = tuple(int(round(float(v))) for v in bbox)
+                    except (TypeError, ValueError):
+                        bbox_key = None
+                gid_map[gid] = (idx, bbox_key, bi)
+
+    entries: Dict[Any, Dict[str, Any]] = {}
+    for idx, prl in pages_blocks:
+        for b in prl:
+            if not isinstance(b, dict):
+                continue
+            if str(b.get("block_label") or "").strip().lower() != "table":
+                continue
+            gid = b.get("global_block_id")
+            ggroup = b.get("global_group_id")
+            if gid is None or ggroup is None or gid == ggroup:
+                continue
+            bbox = b.get("block_bbox")
+            if bbox is None or len(bbox) != 4:
+                continue
+            try:
+                bbox_key = tuple(int(round(float(v))) for v in bbox)
+            except (TypeError, ValueError):
+                continue
+            target = gid_map.get(ggroup)
+            continued_from = None
+            if target is not None:
+                t_page, t_bbox, t_bi = target
+                continued_from = f"p{t_page}-b{t_bi}"
+                if t_bbox is not None:
+                    entries.setdefault(
+                        (t_page, t_bbox),
+                        {
+                            "page": t_page,
+                            "bbox": list(t_bbox),
+                            "merged_across_pages": True,
+                            "continued_from": None,
+                        },
+                    )
+            entries[(idx, bbox_key)] = {
+                "page": idx,
+                "bbox": list(bbox_key),
+                "merged_across_pages": True,
+                "continued_from": continued_from,
+            }
+    return list(entries.values())
+
+
+# ---------------------------------------------------------------------------
+# GPU stats
+# ---------------------------------------------------------------------------
+def _nvidia_smi_mem_mb() -> Optional[float]:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run(
+            [exe, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if out.returncode != 0:
+            return None
+        first = out.stdout.strip().splitlines()[0].strip()
+        return float(first)
+    except Exception:
+        return None
+
+
+class _GpuSampler(threading.Thread):
+    def __init__(self, interval: float = 1.0) -> None:
+        super().__init__(daemon=True)
+        self.interval = interval
+        self._stop_evt = threading.Event()
+        self.samples: List[Dict[str, Any]] = []
+
+    def run(self) -> None:  # type: ignore[override]
+        while not self._stop_evt.is_set():
+            mem = _nvidia_smi_mem_mb()
+            if mem is not None:
+                self.samples.append({"t": time.time(), "mem_used_mb": mem})
+            self._stop_evt.wait(self.interval)
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+
+    def peak_mb(self) -> Optional[float]:
+        if not self.samples:
+            return None
+        return max(s["mem_used_mb"] for s in self.samples)
+
+
+# ---------------------------------------------------------------------------
+# pipeline creation
+# ---------------------------------------------------------------------------
+def _detect_engine(pipeline) -> str:
+    """Best-effort detection of the VL recognition engine actually in use."""
+    try:
+        cfg = getattr(pipeline, "_merged_paddlex_config", None)
+        if cfg is not None:
+            vl = (cfg.get("SubModules") or {}).get("VLRecognition") or {}
+            genai = vl.get("genai_config") or {}
+            backend = genai.get("backend")
+            if backend:
+                if backend == "native" or genai.get("server_url") is None:
+                    return "native" if backend == "native" else str(backend)
+                return "vllm-server" if "vllm" in str(backend) else str(backend)
+    except Exception:
+        pass
+    return "native"
+
+
+def _detect_models(pipeline) -> Dict[str, Any]:
+    models: Dict[str, Any] = {}
+    try:
+        cfg = getattr(pipeline, "_merged_paddlex_config", None)
+        if cfg is not None:
+            sub = cfg.get("SubModules") or {}
+            ld = sub.get("LayoutDetection") or {}
+            vl = sub.get("VLRecognition") or {}
+            if ld.get("model_name"):
+                models["layout_detection"] = ld.get("model_name")
+            if vl.get("model_name"):
+                models["vl_recognition"] = vl.get("model_name")
+            if vl.get("model_dir"):
+                models["vl_recognition_dir"] = vl.get("model_dir")
+            if ld.get("model_dir"):
+                models["layout_detection_dir"] = ld.get("model_dir")
+    except Exception:
+        pass
+    return models or dict(DEFAULT_MODELS)
+
+
+def _make_pipeline(
+    pipeline_version: str,
+    chart: Optional[bool] = None,
+    seal: Optional[bool] = None,
+    deform: Optional[bool] = None,
+    device: Optional[str] = None,
+):
+    from paddleocr import PaddleOCRVL
+
+    kwargs: Dict[str, Any] = {"pipeline_version": pipeline_version}
+    if chart is not None:
+        kwargs["use_chart_recognition"] = chart
+    if seal is not None:
+        kwargs["use_seal_recognition"] = seal
+    if deform is not None:
+        kwargs["use_layout_deform"] = deform
+    if device:
+        kwargs["device"] = device
+    return PaddleOCRVL(**kwargs)
+
+
+def _backend_info(pipeline, pipeline_version: str) -> Dict[str, Any]:
+    info = dict(DEFAULT_BACKEND)
+    info["profile"] = pipeline_version
+    try:
+        import paddleocr as _po
+
+        info["version"] = f"paddleocr {getattr(_po, '__version__', 'unknown')}"
+    except Exception:
+        pass
+    info["engine"] = _detect_engine(pipeline)
+    info["models"] = _detect_models(pipeline)
+    return info
+
+
+# ---------------------------------------------------------------------------
+# table recognition (cell boxes) — runs in a separate subprocess
+# ---------------------------------------------------------------------------
+def prepare_table_crops(
+    page_results: List[PageResult],
+    output_dir: Path,
+    raw_dir: Path,
+    *,
+    pad: int = TABLE_CROP_PAD,
+    log=print,
+) -> List[Dict[str, Any]]:
+    """Crop each ``table`` block region from the rendered page image.
+
+    Returns manifest entries for :mod:`paddleocr_ir.table_worker`; table ids
+    follow the adapter convention ``p{page}-t{n}`` (page-local table counter).
+    """
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover
+        log("[paddleocr_ir] warning: Pillow unavailable, table crops skipped")
+        return []
+    crops_dir = Path(raw_dir) / "table_crops"
+    manifest_tables: List[Dict[str, Any]] = []
+    for page in sorted(page_results, key=lambda p: p.index):
+        res = unwrap_result(page.raw)
+        parsing = res.get("parsing_res_list")
+        if not isinstance(parsing, list):
+            continue
+        table_counter = 0
+        page_idx = page.index
+        for blk in parsing:
+            if not isinstance(blk, dict):
+                continue
+            label = str(blk.get("block_label") or "").strip().lower()
+            if label != "table":
+                continue
+            tid = f"p{page_idx}-t{table_counter}"
+            table_counter += 1
+            bbox_px = to_int_bbox(blk.get("block_bbox"))
+            if bbox_px is None or page.image_abs_path is None:
+                log(f"[paddleocr_ir] warning: {tid} skipped (no bbox or page image)")
+                continue
+            try:
+                with Image.open(page.image_abs_path) as im:
+                    iw, ih = im.size
+                    sx = iw / float(page.coord_width or page.width or iw)
+                    sy = ih / float(page.coord_height or page.height or ih)
+                    x0 = max(0, int(round(bbox_px[0] * sx)) - pad)
+                    y0 = max(0, int(round(bbox_px[1] * sy)) - pad)
+                    x1 = min(iw, int(round(bbox_px[2] * sx)) + pad)
+                    y1 = min(ih, int(round(bbox_px[3] * sy)) + pad)
+                    if x1 - x0 < 2 or y1 - y0 < 2:
+                        log(f"[paddleocr_ir] warning: {tid} bbox too small, table recognition skipped")
+                        continue
+                    crops_dir.mkdir(parents=True, exist_ok=True)
+                    crop_abs = crops_dir / f"{tid}.png"
+                    im.crop((x0, y0, x1, y1)).save(crop_abs, format="PNG")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[paddleocr_ir] warning: {tid} crop failed: {exc}")
+                continue
+            # crop offset is expressed in page coordinate space
+            quad = blk.get("block_quad")
+            if quad is None:
+                quad = blk.get("block_polygon_points")
+            manifest_tables.append(
+                {
+                    "table_id": tid,
+                    "page": page_idx,
+                    "crop_path": str(crop_abs.resolve()),
+                    "raw_path": str((Path(raw_dir) / f"table_{tid}.json").resolve()),
+                    "crop_bbox_px": [
+                        int(round(x0 / sx)),
+                        int(round(y0 / sy)),
+                        int(round(x1 / sx)),
+                        int(round(y1 / sy)),
+                    ],
+                    "table_bbox_px": bbox_px,
+                    "block_quad": quad,
+                    "page_size": [int(page.width), int(page.height)],
+                    "page_image": page.image,
+                }
+            )
+    return manifest_tables
+
+
+def run_table_recognition(
+    manifest_tables: List[Dict[str, Any]],
+    raw_dir: Path,
+    *,
+    device: Optional[str] = None,
+    timeout: int = 3600,
+    log=print,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Run the table-recognition worker subprocess; return (records, stats)."""
+    raw_dir = Path(raw_dir)
+    manifest_path = raw_dir / "table_manifest.json"
+    stats_path = raw_dir / "table_run_stats.json"
+    manifest = {
+        "tables": manifest_tables,
+        "device": device,
+        "stats_path": str(stats_path.resolve()),
+    }
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    worker = Path(__file__).resolve().with_name("table_worker.py")
+    cmd = [sys.executable, str(worker), str(manifest_path)]
+    log(
+        f"[paddleocr_ir] table recognition (subprocess): "
+        f"{len(manifest_tables)} table(s) ..."
+    )
+    t0 = time.time()
+    proc = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"[paddleocr_ir] warning: table worker failed to run: {exc}")
+    if proc is not None:
+        for line in (proc.stderr or "").splitlines():
+            if line.startswith("[table_worker]"):
+                log(line)
+            elif proc.returncode != 0 and line.strip():
+                log(f"[table_worker][stderr] {line}")
+        if proc.returncode != 0:
+            log(
+                f"[paddleocr_ir] warning: table worker exited with code "
+                f"{proc.returncode}"
+            )
+    records: Dict[str, Dict[str, Any]] = {}
+    for item in manifest_tables:
+        p = Path(item["raw_path"])
+        if not p.is_file():
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                records[item["table_id"]] = json.load(f)
+        except (OSError, ValueError) as exc:
+            log(f"[paddleocr_ir] warning: could not read {p}: {exc}")
+    stats: Dict[str, Any] = {}
+    if stats_path.is_file():
+        try:
+            with open(stats_path, "r", encoding="utf-8") as f:
+                stats = json.load(f)
+        except (OSError, ValueError):
+            stats = {}
+    stats["wall_seconds"] = round(time.time() - t0, 3)
+    return records, stats
+
+
+def _release_pipeline(pipeline) -> None:
+    """Best-effort release of the PaddleOCR-VL pipeline and its GPU memory."""
+    try:
+        pipeline.close()
+    except Exception:
+        pass
+    del pipeline
+    gc.collect()
+    try:
+        import paddle  # type: ignore
+
+        paddle.device.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# main runner
+# ---------------------------------------------------------------------------
+def run_pipeline(
+    input_path: Path,
+    output_dir: Path,
+    *,
+    pages: Optional[str] = None,
+    pipeline_version: str = "v1.8",
+    dpi: int = 200,
+    postprocess: bool = True,
+    chart: Optional[bool] = None,
+    seal: Optional[bool] = None,
+    deform: Optional[bool] = None,
+    device: Optional[str] = None,
+    crop_images: bool = True,
+    cells: bool = True,
+    polygons: bool = True,
+    stats_path: Optional[Path] = None,
+    log=print,
+) -> Dict[str, Any]:
+    """Run PaddleOCR-VL on ``input_path`` and write ocr-ir/1 outputs.
+
+    Returns the IR dict.
+    """
+    input_path = Path(input_path).resolve()
+    output_dir = Path(output_dir).resolve()
+    if not input_path.exists():
+        raise FileNotFoundError(f"input file not found: {input_path}")
+
+    t_start = time.time()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir = output_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- 1. page selection + rendering --------------------------------
+    is_pdf = input_path.suffix.lower() in PDF_SUFFIXES
+    total_pages = _pdf_page_count(input_path) if is_pdf else 1
+    page_indices = parse_pages_arg(pages, total_pages) or list(range(total_pages))
+    t_render0 = time.time()
+    _, page_infos = render_input_pages(input_path, output_dir, page_indices, dpi=dpi)
+    t_render = time.time() - t_render0
+    log(
+        f"[paddleocr_ir] rendered {len(page_infos)}/{total_pages} page(s) "
+        f"at {dpi} dpi in {t_render:.2f}s"
+    )
+
+    # ---- 2. pipeline init ---------------------------------------------
+    t_init0 = time.time()
+    pipeline = _make_pipeline(
+        pipeline_version, chart=chart, seal=seal, deform=deform, device=device
+    )
+    t_init = time.time() - t_init0
+    backend = _backend_info(pipeline, pipeline_version)
+    log(
+        f"[paddleocr_ir] pipeline ready in {t_init:.2f}s "
+        f"(engine={backend['engine']}, version={backend['version']})"
+    )
+
+    # resolved paddlex config for traceability
+    try:
+        pipeline.export_paddlex_config_to_yaml(str(raw_dir / "pipeline_config_resolved.yaml"))
+    except Exception as exc:  # non-fatal
+        log(f"[paddleocr_ir] warning: could not dump resolved config: {exc}")
+
+    # ---- 3. per-page prediction ---------------------------------------
+    sampler = _GpuSampler(interval=1.0)
+    sampler.start()
+    results = []
+    page_results: List[PageResult] = []
+    page_stats: List[Dict[str, Any]] = []
+    try:
+        for info in page_infos:
+            t0 = time.time()
+            outs = list(pipeline.predict(str(info["image_abs"])))
+            elapsed = time.time() - t0
+            if not outs:
+                raise RuntimeError(f"pipeline returned no result for page {info['index']}")
+            res = outs[0]
+            results.append(res)
+            raw_json = _result_json(res)
+            md_text = _result_markdown(res, str(info["image_abs"]))
+            idx = info["index"]
+            with open(raw_dir / f"p{idx}_res.json", "w", encoding="utf-8") as f:
+                json.dump(raw_json, f, ensure_ascii=False)
+            with open(raw_dir / f"p{idx}_markdown.json", "w", encoding="utf-8") as f:
+                json.dump({"markdown_text": md_text}, f, ensure_ascii=False)
+            page_results.append(
+                PageResult(
+                    index=idx,
+                    raw=raw_json,
+                    width=info["width"],
+                    height=info["height"],
+                    image=info["image"],
+                    image_abs_path=info["image_abs"],
+                    markdown_text=md_text,
+                )
+            )
+            page_stats.append(
+                {
+                    "page_index": idx,
+                    "seconds": round(elapsed, 3),
+                    "input_px": [info["width"], info["height"]],
+                }
+            )
+            log(
+                f"[paddleocr_ir] page {idx}: {len(raw_json.get('res', raw_json).get('parsing_res_list', []))} blocks "
+                f"in {elapsed:.2f}s"
+            )
+    finally:
+        sampler.stop()
+        sampler.join(timeout=2)
+
+    # ---- 4. multi-page postprocess ------------------------------------
+    # ``restructure_pages`` is called whenever postprocess is enabled (also for
+    # a single page: PaddleX then runs the lightweight basic restructuring /
+    # title releveling, which still yields a document-level markdown).
+    pp_info = PostprocessInfo(applied=False, merge_tables=False, relevel_titles=False)
+    if postprocess and len(results) >= 1:
+        t0 = time.time()
+        try:
+            pp_out = list(
+                pipeline.restructure_pages(
+                    results, merge_tables=True, relevel_titles=True
+                )
+            )
+            pp_md_parts = []
+            pp_jsons = []
+            for r in pp_out:
+                md_text = _result_markdown(r)
+                if md_text:
+                    pp_md_parts.append(md_text)
+                pp_jsons.append(_result_json(r))
+            pp_md = "\n\n".join(pp_md_parts).strip()
+            if pp_md:
+                pp_md += "\n"
+            with open(raw_dir / "postprocess_res.json", "w", encoding="utf-8") as f:
+                json.dump(pp_jsons, f, ensure_ascii=False)
+            with open(raw_dir / "postprocess_markdown.txt", "w", encoding="utf-8") as f:
+                f.write(pp_md)
+            pp_info = PostprocessInfo(
+                applied=True,
+                markdown_text=pp_md,
+                merge_tables=True,
+                relevel_titles=True,
+                merged_tables=_extract_merged_tables(pp_jsons),
+            )
+            log(f"[paddleocr_ir] restructure_pages done in {time.time() - t0:.2f}s")
+        except Exception as exc:
+            log(f"[paddleocr_ir] warning: restructure_pages failed: {exc}")
+    else:
+        log("[paddleocr_ir] postprocess disabled (--no-postprocess)")
+
+    # ---- 4b. table recognition (cells) in a separate subprocess --------
+    # Run after the 1.8 phase so the two model stacks never coexist on the
+    # GPU: release the 1.8 pipeline first, then spawn the worker process.
+    table_records: Dict[str, Dict[str, Any]] = {}
+    table_stats: Optional[Dict[str, Any]] = None
+    if cells:
+        manifest_tables = prepare_table_crops(page_results, output_dir, raw_dir, log=log)
+        if manifest_tables:
+            _release_pipeline(pipeline)
+            pipeline = None  # type: ignore[assignment]
+            table_records, table_stats = run_table_recognition(
+                manifest_tables, raw_dir, device=device, log=log
+            )
+            if table_stats:
+                log(
+                    f"[paddleocr_ir] table recognition done: "
+                    f"{len(table_records)}/{len(manifest_tables)} table(s), "
+                    f"wall {table_stats.get('wall_seconds')}s, "
+                    f"gpu_peak={table_stats.get('gpu_peak_mem_mb')} MB"
+                )
+        else:
+            log("[paddleocr_ir] no table blocks: table recognition skipped")
+    else:
+        log("[paddleocr_ir] cells disabled (--no-cells): table recognition skipped")
+
+    # ---- 5. build + write IR ------------------------------------------
+    # Capabilities reflect what actually ran in this invocation.
+    caps = default_capabilities(
+        cell_bbox=bool(cells),
+        polygon=bool(polygons),
+        multi_page_postprocess=(
+            ["merge_tables", "relevel_titles"] if pp_info.applied else []
+        ),
+    )
+    ir = build_ir(
+        page_results,
+        source_file=str(input_path),
+        sha256=sha256_file(input_path),
+        total_page_count=total_pages,
+        backend=backend,
+        capabilities=caps,
+        output_dir=output_dir,
+        postprocess=pp_info,
+        crop_images=crop_images,
+        table_records=table_records,
+        cells=cells,
+        polygons=polygons,
+        options={
+            "pages": pages,
+            "dpi": dpi,
+            "pipeline_version": pipeline_version,
+            "use_chart_recognition": chart,
+            "use_seal_recognition": seal,
+            "use_layout_deform": deform,
+            "postprocess_requested": postprocess,
+            "cells_requested": cells,
+            "polygons_requested": polygons,
+        },
+    )
+    write_outputs(ir, output_dir)
+
+    # meta for offline rebuild / traceability
+    meta = {
+        "source": ir["source"],
+        "backend": backend,
+        "capabilities": ir["capabilities"],
+        "pages": [
+            {
+                "index": p["index"],
+                "width": p["width"],
+                "height": p["height"],
+                "image": p["image"],
+            }
+            for p in ir["pages"]
+        ],
+        "postprocess": {
+            "applied": pp_info.applied,
+            "merge_tables": pp_info.merge_tables,
+            "relevel_titles": pp_info.relevel_titles,
+            "markdown_file": "raw/postprocess_markdown.txt" if pp_info.applied else None,
+        },
+        "cells": {
+            "enabled": bool(cells),
+            "polygons_enabled": bool(polygons),
+        },
+        "table_records": [
+            {"table_id": tid, "file": f"raw/table_{tid}.json"}
+            for tid in sorted(table_records)
+        ],
+        "options": ir["doc"].get("options", {}),
+    }
+    with open(raw_dir / "meta.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    # ---- 6. stats ------------------------------------------------------
+    stats = {
+        "input": str(input_path),
+        "output_dir": str(output_dir),
+        "pipeline_version": pipeline_version,
+        "total_pages": total_pages,
+        "processed_pages": [p.index for p in page_results],
+        "dpi": dpi,
+        "init_seconds": round(t_init, 3),
+        "render_seconds": round(t_render, 3),
+        "page_stats": page_stats,
+        "predict_seconds": round(sum(s["seconds"] for s in page_stats), 3),
+        "total_seconds": round(time.time() - t_start, 3),
+        "gpu_peak_mem_mb": sampler.peak_mb(),
+        "gpu_mem_samples": sampler.samples,
+        "engine": backend.get("engine"),
+        "cells": {
+            "enabled": bool(cells),
+            "polygons_enabled": bool(polygons),
+            "tables_total": len(ir["tables"]),
+            "tables_with_cells": ir["doc"].get("cells", {}).get("tables_with_cells"),
+            "cell_count": len(ir.get("table_cells") or []),
+        },
+        "table_recognition": table_stats,
+    }
+    if stats_path:
+        stats_path = Path(stats_path)
+        stats_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(stats_path, "w", encoding="utf-8") as f:
+            json.dump(stats, f, ensure_ascii=False, indent=2)
+    try:
+        with open(raw_dir / "run_stats.json", "w", encoding="utf-8") as f:
+            json.dump(stats, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+    log(
+        f"[paddleocr_ir] done: {len(ir['blocks'])} blocks, {len(ir['tables'])} tables, "
+        f"{len(ir.get('table_cells') or [])} cells, "
+        f"{stats['total_seconds']}s total, gpu_peak_1.8={stats['gpu_peak_mem_mb']} MB"
+    )
+    return ir
+
+
+# ---------------------------------------------------------------------------
+# offline rebuild from saved raw results
+# ---------------------------------------------------------------------------
+def rebuild_from_raw(
+    raw_dir: Path,
+    output_dir: Path,
+    *,
+    crop_images: bool = True,
+) -> Dict[str, Any]:
+    """Rebuild ocr_ir.json from an existing ``raw/`` directory (no PaddleOCR)."""
+    raw_dir = Path(raw_dir)
+    output_dir = Path(output_dir)
+    meta_path = raw_dir / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"meta.json not found in {raw_dir}")
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    source_root = raw_dir.parent  # pages/ live next to raw/
+    page_results: List[PageResult] = []
+    for p in meta.get("pages", []):
+        idx = int(p["index"])
+        res_path = raw_dir / f"p{idx}_res.json"
+        with open(res_path, "r", encoding="utf-8") as f:
+            raw_json = json.load(f)
+        md_text = None
+        md_path = raw_dir / f"p{idx}_markdown.json"
+        if md_path.exists():
+            with open(md_path, "r", encoding="utf-8") as f:
+                md_text = json.load(f).get("markdown_text")
+        img_rel = p.get("image")
+        img_abs = (source_root / img_rel) if img_rel else None
+        page_results.append(
+            PageResult(
+                index=idx,
+                raw=raw_json,
+                width=int(p["width"]),
+                height=int(p["height"]),
+                image=img_rel,
+                image_abs_path=img_abs if (img_abs and img_abs.exists()) else None,
+                markdown_text=md_text,
+            )
+        )
+
+    pp_meta = meta.get("postprocess") or {}
+    pp_info = PostprocessInfo(
+        applied=bool(pp_meta.get("applied")),
+        merge_tables=bool(pp_meta.get("merge_tables")),
+        relevel_titles=bool(pp_meta.get("relevel_titles")),
+    )
+    if pp_info.applied and pp_meta.get("markdown_file"):
+        pp_md_path = source_root / pp_meta["markdown_file"]
+        if pp_md_path.exists():
+            pp_info.markdown_text = pp_md_path.read_text(encoding="utf-8")
+
+    table_records: Dict[str, Dict[str, Any]] = {}
+    for entry in meta.get("table_records") or []:
+        if not isinstance(entry, dict) or not entry.get("file"):
+            continue
+        rec_path = source_root / entry["file"]
+        if rec_path.is_file():
+            try:
+                with open(rec_path, "r", encoding="utf-8") as f:
+                    table_records[entry.get("table_id")] = json.load(f)
+            except (OSError, ValueError):
+                pass
+    cells_meta = meta.get("cells") if isinstance(meta.get("cells"), dict) else {}
+    cells_enabled = bool(cells_meta.get("enabled", bool(table_records)))
+    polygons_enabled = bool(cells_meta.get("polygons_enabled", True))
+
+    ir = build_ir(
+        page_results,
+        source_file=meta.get("source", {}).get("file", ""),
+        sha256=meta.get("source", {}).get("sha256", ""),
+        total_page_count=meta.get("source", {}).get("page_count"),
+        backend=meta.get("backend"),
+        capabilities=meta.get("capabilities"),
+        output_dir=output_dir,
+        postprocess=pp_info,
+        crop_images=crop_images,
+        table_records=table_records,
+        cells=cells_enabled,
+        polygons=polygons_enabled,
+        options=(meta.get("options") or {}),
+    )
+    write_outputs(ir, output_dir)
+    return ir

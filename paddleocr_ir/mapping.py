@@ -1,0 +1,160 @@
+"""Label normalization for the ocr-ir/1 public type set.
+
+The finalized IR contract (MinerU + PaddleOCR alignment) defines the common
+``blocks[].type`` vocabulary as:
+
+    text, doc_title, paragraph_title, header, footer, page_number, list,
+    image, seal, chart, table, table_caption, table_footnote, formula, other
+
+PaddleOCR-VL emits PP-DocLayoutV4 ``block_label`` values.  We map each raw
+label to one common type and keep the original label in ``source_label``.
+When the mapped type differs from the raw label, the raw label is additionally
+stored in ``sub_type`` (otherwise ``sub_type`` is ``None``).
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+# Common type vocabulary (order kept stable for documentation/tests).
+COMMON_TYPES: Tuple[str, ...] = (
+    "text",
+    "doc_title",
+    "paragraph_title",
+    "header",
+    "footer",
+    "page_number",
+    "list",
+    "image",
+    "seal",
+    "chart",
+    "table",
+    "table_caption",
+    "table_footnote",
+    "formula",
+    "other",
+)
+
+# PP-DocLayoutV4 / PaddleOCR-VL raw labels -> common type.
+# Notes on the finalized contract:
+#   * figure_title -> table_caption (contract folds figure captions into it)
+#   * footnote / vision_footnote -> table_footnote
+#   * display_formula / inline_formula / formula / formula_number -> formula
+#   * number -> page_number (PP-DocLayout ``number`` is the page number class)
+#   * header_image / footer_image are layout noise classes -> header/footer
+#   * vertical_text / content / abstract / reference* are prose -> text
+LABEL_TO_TYPE = {
+    # titles
+    "doc_title": "doc_title",
+    "title": "doc_title",
+    "document_title": "doc_title",
+    "paragraph_title": "paragraph_title",
+    "sub_title": "paragraph_title",
+    "section_title": "paragraph_title",
+    # prose / text-like
+    "text": "text",
+    "vertical_text": "text",
+    "content": "text",
+    "abstract": "text",
+    "algorithm": "text",
+    "reference": "text",
+    "reference_content": "text",
+    "aside_text": "text",
+    "text_block": "text",
+    # tables
+    "table": "table",
+    "table_title": "table_caption",
+    "table_caption": "table_caption",
+    "figure_title": "table_caption",
+    "figure_caption": "table_caption",
+    "chart_title": "table_caption",
+    # footnotes
+    "footnote": "table_footnote",
+    "vision_footnote": "table_footnote",
+    "table_footnote": "table_footnote",
+    # images / charts / seals
+    "image": "image",
+    "figure": "image",
+    "picture": "image",
+    "chart": "chart",
+    "seal": "seal",
+    "stamp": "seal",
+    # page furniture
+    "header": "header",
+    "header_image": "header",
+    "footer": "footer",
+    "footer_image": "footer",
+    "page_number": "page_number",
+    "number": "page_number",
+    "page_no": "page_number",
+    # formulas
+    "formula": "formula",
+    "display_formula": "formula",
+    "inline_formula": "formula",
+    "formula_number": "formula",
+    "equation": "formula",
+    # lists
+    "list": "list",
+    "list_item": "list",
+    "ordered_list": "list",
+    "unordered_list": "list",
+}
+
+# Block types that the adapter crops out of the rendered page image and saves
+# under ``<output_dir>/block_images/{block_id}.png``.
+CROP_TYPES = frozenset({"image", "chart", "seal"})
+# Raw labels that are cropped even though they normalize to header/footer.
+CROP_LABELS = frozenset({"image", "chart", "seal", "header_image", "footer_image"})
+
+# Common types treated as table-related for optional ``parent_table`` links.
+TABLE_CAPTION_TYPES = frozenset({"table_caption", "table_footnote"})
+
+
+def normalize_label(raw_label: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Map a PaddleOCR-VL ``block_label`` to ``(type, sub_type)``.
+
+    Unknown / empty labels fall back to ``("other", <raw label or None>)``.
+    ``sub_type`` keeps the original raw label whenever it carries information
+    beyond the common type (i.e. raw label != mapped type).
+    """
+    raw = (raw_label or "").strip()
+    key = raw.lower()
+    mapped = LABEL_TO_TYPE.get(key, "other")
+    if raw and key != mapped:
+        sub_type: Optional[str] = raw
+    else:
+        sub_type = None
+    return mapped, sub_type
+
+
+def is_crop_block(block_type: str, source_label: Optional[str]) -> bool:
+    """Whether a block should be cropped from the page image."""
+    label = (source_label or "").strip().lower()
+    return block_type in CROP_TYPES or label in CROP_LABELS
+
+
+def default_capabilities(**overrides) -> dict:
+    """Fixed-key capability matrix for the PaddleOCR-VL backend.
+
+    Keys are copied verbatim from the finalized contract:
+    block_bbox, cell_bbox, reading_order, html_tables, confidence, polygon,
+    page_image, image_crops, multi_page_postprocess, chart_seal_default_image.
+
+    Cell-level boxes come from PaddleOCR table recognition run on each table
+    block (``cell_bbox=True``); polygons come from PaddleOCR-VL ``block_quad``
+    (blocks) and rectangular cell boxes (cells) (``polygon=True``).
+    """
+    caps = {
+        "block_bbox": True,
+        "cell_bbox": True,
+        "reading_order": True,
+        "html_tables": True,
+        "confidence": "layout_only",
+        "polygon": True,
+        "page_image": True,
+        "image_crops": True,
+        "multi_page_postprocess": ["merge_tables", "relevel_titles"],
+        "chart_seal_default_image": True,
+    }
+    caps.update(overrides)
+    return caps
