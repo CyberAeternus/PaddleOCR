@@ -311,6 +311,7 @@ def _process_table(
     pipe,
     orient: Optional[_OrientationClassifier],
     tmpdir: Path,
+    ocr_engine: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Run rotation correction + table recognition for one table crop.
 
@@ -324,6 +325,7 @@ def _process_table(
         "table_bbox_px": item.get("table_bbox_px"),
         "page_size": item.get("page_size"),
         "mode": "cells_trans_to_html",
+        "ocr_engine": ocr_engine,
         "error": None,
         "seconds": None,
         "rotation": None,
@@ -583,7 +585,7 @@ def _run_tables(
                 f"orientation model: {'ok' if orient else 'unavailable'})"
             )
         for item in tables:
-            record, entry = _process_table(item, pipe, orient, tmpdir)
+            record, entry = _process_table(item, pipe, orient, tmpdir, ocr_engine=ocr_engine)
             records[str(item.get("table_id"))] = record
             raw_path = Path(item["raw_path"])
             raw_path.parent.mkdir(parents=True, exist_ok=True)

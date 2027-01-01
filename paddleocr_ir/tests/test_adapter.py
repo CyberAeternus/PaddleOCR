@@ -82,7 +82,7 @@ class TestBuildIR(unittest.TestCase):
             self.assertEqual(ir["source"]["file"], "C:/data/invoice.pdf")
             self.assertEqual(ir["source"]["page_count"], 1)
             self.assertEqual(ir["backend"]["id"], "paddleocr_vl")
-            self.assertEqual(ir["pages"][0], {"index": 0, "width": PAGE_W, "height": PAGE_H, "image": "pages/page_0.png"})
+            self.assertEqual(ir["pages"][0], {"index": 0, "width": PAGE_W, "height": PAGE_H, "image": "pages/page_0.png", "status": "ok"})
 
             blocks = ir["blocks"]
             self.assertEqual([b["id"] for b in blocks], [f"p0-b{i}" for i in range(7)])

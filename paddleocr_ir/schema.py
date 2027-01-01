@@ -26,6 +26,22 @@ REQUIRED_CAPABILITY_KEYS = (
     "chart_seal_default_image",
 )
 
+# issue #8 optional enums (KunOCR ocr-ir/1)
+PAGE_STATUSES = ("ok", "partial_failed", "failed")
+BLOCK_STATUSES = ("ok", "failed", "skipped_no_vlm", "skipped_seal", "skipped")
+REGION_SCORE_LEVELS = ("none", "independent")
+EXTRA_BOOL_CAPABILITIES = (
+    "block_polygon",
+    "region_status",
+    "streaming",
+    "kie",
+    "rotation_auto",
+    "native_text_layer",
+    "chart_to_table",
+    "seal",
+    "formula",
+)
+
 _BLOCK_ID_RE = re.compile(r"^p\d+-b\d+$")
 _TABLE_ID_RE = re.compile(r"^p\d+-t\d+$")
 _CELL_ID_RE = re.compile(r"^p\d+-t\d+-r\d+c\d+$")
@@ -131,13 +147,22 @@ def _check_capabilities(caps: Any, errors: List[str]) -> None:
         "page_image",
         "image_crops",
         "chart_seal_default_image",
-    ):
+    ) + EXTRA_BOOL_CAPABILITIES:
         if key in caps and not isinstance(caps[key], bool):
             errors.append(f"capabilities.{key}: expected bool, got {caps[key]!r}")
     if "confidence" in caps and caps["confidence"] not in ("full", "layout_only", "none"):
         errors.append(
             f"capabilities.confidence: expected 'full'|'layout_only'|'none', got {caps['confidence']!r}"
         )
+    if "region_score" in caps and caps["region_score"] not in REGION_SCORE_LEVELS:
+        errors.append(
+            f"capabilities.region_score: expected 'none'|'independent', got {caps['region_score']!r}"
+        )
+    lang = caps.get("language")
+    if lang is not None and not (
+        isinstance(lang, list) and all(isinstance(x, str) for x in lang)
+    ):
+        errors.append(f"capabilities.language: expected list[str], got {lang!r}")
     mpp = caps.get("multi_page_postprocess")
     if mpp is not None and not (
         isinstance(mpp, list) and all(isinstance(x, str) for x in mpp)
@@ -239,6 +264,11 @@ def validate_ir(ir: Any) -> List[str]:
             img = p.get("image")
             if img is not None and not isinstance(img, str):
                 errors.append(f"pages[{i}].image: expected string or null")
+            pstatus = p.get("status")
+            if pstatus is not None and pstatus not in PAGE_STATUSES:
+                errors.append(
+                    f"pages[{i}].status: {pstatus!r} not in {PAGE_STATUSES}"
+                )
 
     # blocks
     blocks = ir.get("blocks")
@@ -297,6 +327,11 @@ def validate_ir(ir: Any) -> List[str]:
                 _page_orders.add(sig)
             if b.get("parent_table") is not None and not isinstance(b.get("parent_table"), str):
                 errors.append(f"{prefix}.parent_table: expected string or null")
+            bstatus = b.get("status")
+            if bstatus is not None and bstatus not in BLOCK_STATUSES:
+                errors.append(
+                    f"{prefix}.status: {bstatus!r} not in {BLOCK_STATUSES}"
+                )
             conf = b.get("confidence")
             if conf is not None and (not _is_num(conf) or not (0.0 <= float(conf) <= 1.0)):
                 errors.append(f"{prefix}.confidence: expected null or number in [0,1]")
@@ -439,6 +474,13 @@ def validate_ir(ir: Any) -> List[str]:
             for key in ("text", "html"):
                 if c.get(key) is not None and not isinstance(c.get(key), str):
                     errors.append(f"{prefix}.{key}: expected string or null")
+            cconf = c.get("confidence")
+            if cconf is not None:
+                if not _is_num(cconf) or not (0.0 <= float(cconf) <= 1.0):
+                    errors.append(f"{prefix}.confidence: expected null or number in [0,1]")
+            csrc = c.get("confidence_source")
+            if csrc is not None and not isinstance(csrc, str):
+                errors.append(f"{prefix}.confidence_source: expected string or null")
             if isinstance(tid, str):
                 cells_by_table.setdefault(tid, []).append(c)
 

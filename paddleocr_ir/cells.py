@@ -213,6 +213,7 @@ def build_table_cells(
     page_height: float,
     tolerance: Optional[float] = None,
     min_ocr_overlap: float = 0.5,
+    confidence_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build ``table_cells`` + matching HTML from a table recognition result.
 
@@ -357,7 +358,8 @@ def build_table_cells(
     ocr_pred = table_res.get("table_ocr_pred") or {}
     ocr_boxes_raw = ocr_pred.get("rec_boxes") or []
     ocr_texts = ocr_pred.get("rec_texts") or []
-    per_cell: Dict[int, List[Tuple[float, float, int, str]]] = {}
+    ocr_scores = ocr_pred.get("rec_scores") or []
+    per_cell: Dict[int, List[Tuple[float, float, int, str, Optional[float]]]] = {}
     for oi, (raw_box, text) in enumerate(zip(ocr_boxes_raw, ocr_texts)):
         b = _box_to_xyxy(raw_box)
         if b is None or not isinstance(text, str) or not text.strip():
@@ -375,13 +377,30 @@ def build_table_cells(
             if ratio > best_ratio:
                 best_i, best_ratio = ci, ratio
         if best_i >= 0 and best_ratio >= min_ocr_overlap:
-            per_cell.setdefault(best_i, []).append((ob[1], ob[0], oi, text.strip()))
+            raw_score = ocr_scores[oi] if oi < len(ocr_scores) else None
+            score: Optional[float] = None
+            try:
+                if raw_score is not None and not isinstance(raw_score, bool):
+                    val = float(raw_score)
+                    if val == val and 0.0 <= val <= 1.0:  # finite, in range
+                        score = val
+            except (TypeError, ValueError):
+                score = None
+            per_cell.setdefault(best_i, []).append(
+                (ob[1], ob[0], oi, text.strip(), score)
+            )
 
     for ci, cell in enumerate(accepted):
         parts = per_cell.get(ci, [])
         parts.sort(key=lambda t: (t[0], t[1], t[2]))
         text = " ".join(p[3] for p in parts).strip()
         cell["text"] = text
+        scores = [p[4] for p in parts if p[4] is not None]
+        # cell confidence = mean of the OCR rec scores of the text boxes
+        # assigned to this cell; null when the cell has no scored OCR text.
+        cell["confidence"] = (
+            round(sum(scores) / float(len(scores)), 4) if scores and text else None
+        )
 
     # 6) cells (row-major order) with normalised bbox / polygon
     accepted.sort(key=lambda c: (c["row"], c["col"], c["bi"]))
@@ -404,6 +423,10 @@ def build_table_cells(
                 "polygon": poly,
                 "text": cell["text"],
                 "html": _escape_html(cell["text"]),
+                "confidence": cell.get("confidence"),
+                "confidence_source": (
+                    confidence_source if cell.get("confidence") is not None else None
+                ),
             }
         )
     if not cells:
@@ -664,6 +687,7 @@ def build_rotated_table_cells(
     page_width: float,
     page_height: float,
     min_ocr_overlap: float = 0.5,
+    confidence_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build cells/HTML in the upright image space, then map geometry to the page.
 
@@ -691,6 +715,7 @@ def build_rotated_table_cells(
             page_width=page_width,
             page_height=page_height,
             min_ocr_overlap=min_ocr_overlap,
+            confidence_source=confidence_source,
         )
     base = build_table_cells(
         table_id,
@@ -700,6 +725,7 @@ def build_rotated_table_cells(
         page_width=float(steps[-1]["to_size"][0]),
         page_height=float(steps[-1]["to_size"][1]),
         min_ocr_overlap=min_ocr_overlap,
+        confidence_source=confidence_source,
     )
     if not base.get("ok"):
         return base

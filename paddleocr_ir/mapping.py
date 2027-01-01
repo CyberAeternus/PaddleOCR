@@ -163,12 +163,45 @@ def is_crop_block(block_type: str, source_label: Optional[str]) -> bool:
     return block_type in CROP_TYPES or label in CROP_LABELS
 
 
+# ---------------------------------------------------------------------------
+# language support (capabilities.language) — issue #8 A1
+# ---------------------------------------------------------------------------
+# Provenance (code / docs in this repository):
+#   * PP-OCRv6 medium/small: 50 languages — docs/version3.x/algorithm/PP-OCRv6/
+#     PP-OCRv6.md §四 "语言支持": 简体中文、繁体中文、英文、日文 + 46 种拉丁语系语言
+#     (code list: paddleocr/_utils/langs.py LATIN_LANGS - {"pi"} plus
+#     {"ch", "chinese_cht", "en", "japan"}, see paddleocr/_pipelines/ocr.py
+#     _PPOCRV6_LANGS).  Used for table-cell text (default --ocr-engine ppocrv6).
+#   * PaddleOCR-VL-1.8 recognition: docs/version3.x/algorithm/PaddleOCR-VL/
+#     PaddleOCR-VL-1.8.md — MDPBench 17 languages (not enumerated in the doc)
+#     and CMLOCRBench "八种少数民族文字": 藏文、传统蒙古文、维吾尔语、哈萨克语、
+#     凉山规范彝文、朝鲜语、壮语、白语.
+# Codes are BCP-47-like short codes (zh, zh-Hant, en, ja, ...); the 8 minority
+# scripts use bo, mn-Mong, ug, kk, ii, ko, za, bca (Central Bai).
+PPOCRV6_CORE_LANG_CODES = ("zh", "zh-Hant", "en", "ja")
+PPOCRV6_LATIN_LANG_CODES = (
+    "fr", "de", "it", "es", "pt", "nl", "pl", "ro", "cs", "sv", "no", "da",
+    "fi", "hu", "tr", "vi", "id", "ms", "az", "af", "bs", "hr", "cy", "et",
+    "ga", "is", "ku", "lt", "lv", "mt", "mi", "oc", "sk", "sl", "sq", "sw",
+    "tl", "uz", "la", "sr-Latn", "ca", "eu", "gl", "lb", "rm", "qu",
+)
+VL18_MINORITY_LANG_CODES = ("bo", "mn-Mong", "ug", "kk", "ii", "ko", "za", "bca")
+SUPPORTED_LANGUAGES = tuple(
+    PPOCRV6_CORE_LANG_CODES + PPOCRV6_LATIN_LANG_CODES + VL18_MINORITY_LANG_CODES
+)
+
+
 def default_capabilities(**overrides) -> dict:
     """Fixed-key capability matrix for the PaddleOCR-VL backend.
 
-    Keys are copied verbatim from the finalized contract:
-    block_bbox, cell_bbox, reading_order, html_tables, confidence, polygon,
-    page_image, image_crops, multi_page_postprocess, chart_seal_default_image.
+    Core contract keys: block_bbox, cell_bbox, reading_order, html_tables,
+    confidence, polygon, page_image, image_crops, multi_page_postprocess,
+    chart_seal_default_image.  Issue #8 adds the KunOCR capability keys
+    (block_polygon, region_status, region_score, streaming, kie, rotation_auto,
+    native_text_layer, language, chart_to_table, seal, formula); their base
+    defaults here are conservative (false/none/[]) and the runner overrides
+    them with the values actually used by the run (--chart/--seal,
+    --doc-orientation, ...).
 
     Cell-level boxes come from PaddleOCR table recognition run on each table
     block (``cell_bbox=True``); polygons come from PaddleOCR-VL ``block_quad``
@@ -181,10 +214,22 @@ def default_capabilities(**overrides) -> dict:
         "html_tables": True,
         "confidence": "layout_only",
         "polygon": True,
+        "block_polygon": True,
         "page_image": True,
         "image_crops": True,
         "multi_page_postprocess": ["merge_tables", "relevel_titles"],
         "chart_seal_default_image": True,
+        # issue #8 keys — conservative defaults; runner sets actual per-run values
+        "region_status": False,
+        "region_score": "none",
+        "streaming": False,
+        "kie": False,
+        "rotation_auto": False,
+        "native_text_layer": False,
+        "language": [],
+        "chart_to_table": False,
+        "seal": False,
+        "formula": False,
     }
     caps.update(overrides)
     return caps

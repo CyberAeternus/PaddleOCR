@@ -6,6 +6,7 @@ Only this module imports ``paddleocr`` / ``paddlex`` (lazily, inside
 
 from __future__ import annotations
 
+import copy
 import gc
 import json
 import shutil
@@ -28,7 +29,7 @@ from .adapter import (
     unwrap_result,
     write_outputs,
 )
-from .mapping import default_capabilities
+from .mapping import SUPPORTED_LANGUAGES, default_capabilities
 from .normalize import to_int_bbox
 
 PDF_SUFFIXES = {".pdf"}
@@ -519,6 +520,144 @@ def _detect_models(pipeline) -> Dict[str, Any]:
     return models or dict(DEFAULT_MODELS)
 
 
+ALLOWED_DOC_ORIENTATION = ("auto", "off")
+
+
+def normalize_doc_orientation(value: Optional[str]) -> str:
+    """Validate ``--doc-orientation`` (``auto`` | ``off``); raises ValueError."""
+    val = (str(value).strip().lower() if value is not None else "") or "auto"
+    if val not in ALLOWED_DOC_ORIENTATION:
+        raise ValueError(
+            f"invalid --doc-orientation {value!r}; supported values: {', '.join(ALLOWED_DOC_ORIENTATION)}"
+        )
+    return val
+
+
+def _doc_angle_from_raw(raw_json: Dict[str, Any]) -> Optional[int]:
+    res = raw_json.get("res", raw_json) if isinstance(raw_json, dict) else {}
+    if not isinstance(res, dict):
+        return None
+    dp = res.get("doc_preprocessor_res")
+    if not isinstance(dp, dict):
+        return None
+    try:
+        return int(round(float(dp.get("angle"))))
+    except (TypeError, ValueError):
+        return None
+
+
+def _init_point_map(angle: int, orig_w: int, orig_h: int):
+    """Return processed-pixel -> original-page-pixel inverse of cv2 rotate_image.
+
+    PaddleX DocPreprocessor rotates the page with ``cv2.getRotationMatrix2D``
+    (counter-clockwise) by the classifier angle (0/90/180/270) and the layout
+    model then runs on the rotated image.  For the 90-degree multiples the
+    inverse is exact (derived from the affine matrix):
+      90:  (x, y) -> (W - y, x)        270: (x, y) -> (y, H - x)
+      180: (x, y) -> (W - x, H - y)    0:   identity
+    where (x, y) are coordinates in the processed image.
+    """
+    a = int(round(angle)) % 360
+    W, H = float(orig_w), float(orig_h)
+
+    def _f(x: float, y: float):
+        if a == 90:
+            return (W - y, x)
+        if a == 180:
+            return (W - x, H - y)
+        if a == 270:
+            return (y, H - x)
+        return (x, y)
+
+    return _f
+
+
+def _map_box(bbox: Any, fn) -> Any:
+    if not (isinstance(bbox, (list, tuple)) and len(bbox) == 4):
+        return bbox
+    try:
+        x0, y0, x1, y1 = [float(v) for v in bbox]
+    except (TypeError, ValueError):
+        return bbox
+    p0 = fn(x0, y0)
+    p1 = fn(x1, y1)
+    return [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+
+
+def _map_quad(quad: Any, fn) -> Any:
+    if not isinstance(quad, (list, tuple)):
+        return quad
+    out = []
+    for pt in quad:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+                x, y = fn(float(pt[0]), float(pt[1]))
+                out.append([x, y])
+            except (TypeError, ValueError):
+                out.append(pt)
+        else:
+            out.append(pt)
+    return out
+
+
+def map_doc_preprocessor_result(
+    raw_json: Dict[str, Any], orig_w: int, orig_h: int
+) -> Tuple[Dict[str, Any], Optional[int]]:
+    """Map a PaddleOCR-VL page result from doc-preprocessor pixels to page pixels.
+
+    When ``use_doc_orientation_classify`` rotates the page, the pipeline runs
+    layout/VLM on the rotated image and reports ``parsing_res_list`` /
+    ``layout_det_res`` in the rotated frame (``width``/``height`` swapped for
+    90/270).  This maps block/layout boxes, quads and polygons back to the
+    original rendered page frame, restores ``width``/``height`` to the page
+    size and records the mapping in ``doc_preprocessor_res``.  Returns
+    ``(mapped_raw_json, angle)``; ``angle`` is None when no doc preprocessor
+    info is present.  For angle 0 the payload is unchanged apart from size
+    bookkeeping.
+    """
+    out = copy.deepcopy(raw_json)
+    res = out.get("res", out) if isinstance(out, dict) else {}
+    if not isinstance(res, dict):
+        return out, None
+    dp = res.get("doc_preprocessor_res")
+    angle = _doc_angle_from_raw(out)
+    if not isinstance(dp, dict) or angle is None:
+        return out, None
+    a = int(round(angle)) % 360
+    fn = _init_point_map(a, orig_w, orig_h)
+    if a in (90, 270):
+        proc_w, proc_h = int(orig_h), int(orig_w)
+    else:
+        proc_w, proc_h = int(orig_w), int(orig_h)
+    for blk in res.get("parsing_res_list") or []:
+        if not isinstance(blk, dict):
+            continue
+        if "block_bbox" in blk:
+            blk["block_bbox"] = _map_box(blk.get("block_bbox"), fn)
+        if blk.get("block_quad") is not None:
+            blk["block_quad"] = _map_quad(blk.get("block_quad"), fn)
+        if blk.get("block_polygon_points") is not None:
+            blk["block_polygon_points"] = _map_quad(blk.get("block_polygon_points"), fn)
+    ld = res.get("layout_det_res")
+    if isinstance(ld, dict):
+        for box in ld.get("boxes") or []:
+            if not isinstance(box, dict):
+                continue
+            if "coordinate" in box:
+                box["coordinate"] = _map_box(box.get("coordinate"), fn)
+            if box.get("quad") is not None:
+                box["quad"] = _map_quad(box.get("quad"), fn)
+    res["width"] = int(orig_w)
+    res["height"] = int(orig_h)
+    dp2 = dict(dp)
+    dp2["angle"] = a
+    dp2["processed_width"] = proc_w
+    dp2["processed_height"] = proc_h
+    dp2["mapped_to_original"] = True
+    res["doc_preprocessor_res"] = dp2
+    return out, a
+
+
 def _make_pipeline(
     pipeline_version: str,
     chart: Optional[bool] = None,
@@ -529,6 +668,7 @@ def _make_pipeline(
     vl_backend: Optional[str] = None,
     vl_server_url: Optional[str] = None,
     vl_api_model_name: Optional[str] = None,
+    doc_orientation: Optional[str] = None,
 ):
     from paddleocr import PaddleOCRVL
 
@@ -539,6 +679,11 @@ def _make_pipeline(
         kwargs["use_seal_recognition"] = seal
     if deform is not None:
         kwargs["use_layout_deform"] = deform
+    if doc_orientation == "auto":
+        # page-level orientation classification (PP-LCNet_x1_0_doc_ori);
+        # doc unwarping (UVDoc) is not enabled.
+        kwargs["use_doc_orientation_classify"] = True
+        kwargs["use_doc_unwarping"] = False
     if device:
         kwargs["device"] = device
     if engine:
@@ -965,14 +1110,15 @@ def run_pipeline(
     pipeline_version: str = "v1.8",
     dpi: int = 200,
     postprocess: bool = True,
-    chart: Optional[bool] = None,
-    seal: Optional[bool] = None,
+    chart: Optional[bool] = True,
+    seal: Optional[bool] = True,
     deform: Optional[bool] = None,
     device: Optional[str] = None,
     engine: Optional[str] = "paddle",
     vl_backend: Optional[str] = "native",
     vl_server_url: Optional[str] = None,
     vl_api_model_name: Optional[str] = None,
+    doc_orientation: Optional[str] = "auto",
     crop_images: bool = True,
     cells: bool = True,
     polygons: bool = True,
@@ -998,6 +1144,11 @@ def run_pipeline(
     vl_server_url = engine_opts["vl_server_url"]
     device = engine_opts["device"]
     ocr_engine = normalize_ocr_engine(ocr_engine)
+    doc_orientation = normalize_doc_orientation(doc_orientation)
+    if chart is None:
+        chart = True
+    if seal is None:
+        seal = True
     if vl_backend != "native":
         log(
             f"[paddleocr_ir] VL recognition backend: {vl_backend} @ {vl_server_url} "
@@ -1033,6 +1184,7 @@ def run_pipeline(
         vl_backend=vl_backend,
         vl_server_url=vl_server_url,
         vl_api_model_name=vl_api_model_name,
+        doc_orientation=doc_orientation,
     )
     t_init = time.time() - t_init0
     backend = _backend_info(
@@ -1070,6 +1222,11 @@ def run_pipeline(
             res = outs[0]
             results.append(res)
             raw_json = _result_json(res)
+            doc_angle: Optional[int] = None
+            if doc_orientation == "auto":
+                raw_json, doc_angle = map_doc_preprocessor_result(
+                    raw_json, int(info["width"]), int(info["height"])
+                )
             md_text = _result_markdown(res, str(info["image_abs"]))
             idx = info["index"]
             with open(raw_dir / f"p{idx}_res.json", "w", encoding="utf-8") as f:
@@ -1092,6 +1249,7 @@ def run_pipeline(
                     "page_index": idx,
                     "seconds": round(elapsed, 3),
                     "input_px": [info["width"], info["height"]],
+                    "doc_angle": doc_angle,
                 }
             )
             log(
@@ -1205,9 +1363,21 @@ def run_pipeline(
     caps = default_capabilities(
         cell_bbox=bool(cells),
         polygon=bool(polygons),
+        block_polygon=bool(polygons),
         multi_page_postprocess=(
             ["merge_tables", "relevel_titles"] if pp_info.applied else []
         ),
+        chart_seal_default_image=(not bool(chart) and not bool(seal)),
+        chart_to_table=bool(chart),
+        seal=bool(seal),
+        formula=True,
+        region_status=True,
+        region_score="none",
+        streaming=False,
+        kie=False,
+        rotation_auto=(doc_orientation == "auto"),
+        native_text_layer=False,
+        language=list(SUPPORTED_LANGUAGES),
     )
     ir = build_ir(
         page_results,
@@ -1240,6 +1410,7 @@ def run_pipeline(
             "ocr_engine": ocr_engine,
             "line_polys": bool(line_polys),
             "table_worker_url": table_worker_url,
+            "doc_orientation": doc_orientation,
         },
     )
     write_outputs(ir, output_dir)
@@ -1304,6 +1475,13 @@ def run_pipeline(
         "vl_backend": backend.get("vl_backend"),
         "ocr_engine": ocr_engine,
         "ocr_models": OCR_ENGINE_MODELS.get(ocr_engine) if cells else None,
+        "doc_orientation": {
+            "mode": doc_orientation,
+            "pages": [
+                {"page_index": ps["page_index"], "angle": ps.get("doc_angle")}
+                for ps in page_stats
+            ],
+        },
         "line_polys": {
             "enabled": bool(line_polys),
             "summary": ir["doc"].get("line_polys"),

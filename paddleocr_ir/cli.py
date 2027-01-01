@@ -11,8 +11,17 @@ Usage (workspace / MinerU workbench contract):
 Other options (normal parse mode):
     --no-postprocess     skip restructure_pages() multi-page postprocess
     --chart / --seal / --deform
-                         pass use_chart_recognition / use_seal_recognition /
-                         use_layout_deform to PaddleOCR-VL
+                         enable chart / seal recognition / layout deform
+                         (chart and seal recognition are ON by default since
+                         issue #8; use --no-chart / --no-seal to disable)
+    --no-chart / --no-seal
+                         disable chart / seal recognition (blocks become
+                         skipped / skipped_seal; chart_to_table / seal=false)
+    --doc-orientation auto|off
+                         page-level orientation correction via Paddle's doc
+                         preprocessor (PP-LCNet_x1_0_doc_ori; default auto,
+                         coordinates mapped back to the original page frame);
+                         off keeps the previous no-preprocessor behaviour
     --dpi N              PDF render DPI (default 200)
     --device DEV         Paddle device: cpu, gpu, gpu:0, ... (default: PaddleOCR choice)
     --engine E           inference engine: paddle (default), paddle_static,
@@ -92,12 +101,29 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--chart",
         action="store_true",
-        help="enable use_chart_recognition (charts become markdown tables)",
+        help="enable use_chart_recognition (default ON since issue #8; kept for compatibility)",
+    )
+    p.add_argument(
+        "--no-chart",
+        action="store_true",
+        help="disable use_chart_recognition (chart blocks are image-only, status=skipped)",
     )
     p.add_argument(
         "--seal",
         action="store_true",
-        help="enable use_seal_recognition (seal blocks carry recognised text)",
+        help="enable use_seal_recognition (default ON since issue #8; kept for compatibility)",
+    )
+    p.add_argument(
+        "--no-seal",
+        action="store_true",
+        help="disable use_seal_recognition (seal blocks are image-only, status=skipped_seal)",
+    )
+    p.add_argument(
+        "--doc-orientation",
+        default="auto",
+        choices=["auto", "off"],
+        help="page-level orientation correction: auto (default; PP-LCNet_x1_0_doc_ori, "
+        "coordinates mapped back to the original page) or off",
     )
     p.add_argument(
         "--deform",
@@ -281,14 +307,15 @@ def main(argv=None) -> int:
                 pipeline_version=args.pipeline_version,
                 dpi=args.dpi,
                 postprocess=not args.no_postprocess,
-                chart=True if args.chart else None,
-                seal=True if args.seal else None,
+                chart=not bool(args.no_chart),
+                seal=not bool(args.no_seal),
                 deform=True if args.deform else None,
                 device=args.device,
                 engine=args.engine,
                 vl_backend=args.vl_backend,
                 vl_server_url=args.vl_server_url,
                 vl_api_model_name=args.vl_api_model_name,
+                doc_orientation=args.doc_orientation,
                 crop_images=not args.no_crop,
                 cells=not args.no_cells,
                 polygons=not args.no_polygons,

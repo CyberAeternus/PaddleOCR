@@ -190,6 +190,69 @@ def is_text_like_for_geometry(block_type: Optional[str], source_label: Optional[
     return (source_label or "").strip().lower() in TEXT_LIKE_LABELS
 
 
+# ---------------------------------------------------------------------------
+# block / page status (issue #8 B1; approximation of the 1.8 whole-page flow)
+# ---------------------------------------------------------------------------
+BLOCK_STATUS_OK = "ok"
+BLOCK_STATUS_FAILED = "failed"
+BLOCK_STATUS_SKIPPED_NO_VLM = "skipped_no_vlm"
+BLOCK_STATUS_SKIPPED_SEAL = "skipped_seal"
+BLOCK_STATUS_SKIPPED = "skipped"
+BLOCK_STATUSES = (
+    BLOCK_STATUS_OK,
+    BLOCK_STATUS_FAILED,
+    BLOCK_STATUS_SKIPPED_NO_VLM,
+    BLOCK_STATUS_SKIPPED_SEAL,
+    BLOCK_STATUS_SKIPPED,
+)
+PAGE_STATUSES = ("ok", "partial_failed", "failed")
+
+# Raw labels that are cropped to block_images/ but never sent to the VLM
+# (plain images and header/footer logo images).
+IMAGE_ONLY_LABELS = frozenset({"image", "figure", "picture", "header_image", "footer_image"})
+
+
+def block_status_for(
+    block_type: Optional[str],
+    source_label: Optional[str],
+    *,
+    chart_enabled: bool,
+    seal_enabled: bool,
+) -> str:
+    """Derive ``blocks[].status`` for one PaddleOCR-VL block.
+
+    PaddleOCR-VL-1.8 is a whole-page pipeline without per-block retry, so the
+    status is a deterministic function of the block label and the enabled
+    recognizers (approximation, never a fabricated per-block failure):
+
+    * ``seal``  -> ``ok`` when seal recognition is enabled, else ``skipped_seal``
+    * ``chart`` -> ``ok`` when chart recognition is enabled, else ``skipped``
+    * ``image`` / ``header_image`` / ``footer_image`` -> ``skipped_no_vlm``
+      (cropped only, never sent to the VLM)
+    * everything else (text, titles, table, formula, ...) -> ``ok``
+    """
+    label = (source_label or "").strip().lower()
+    if block_type == "seal" or label in ("seal", "stamp"):
+        return BLOCK_STATUS_OK if seal_enabled else BLOCK_STATUS_SKIPPED_SEAL
+    if block_type == "chart" or label == "chart":
+        return BLOCK_STATUS_OK if chart_enabled else BLOCK_STATUS_SKIPPED
+    if block_type == "image" or label in IMAGE_ONLY_LABELS:
+        return BLOCK_STATUS_SKIPPED_NO_VLM
+    return BLOCK_STATUS_OK
+
+
+def page_status_from_block_statuses(statuses: List[str]) -> str:
+    """``failed`` if every block failed, ``partial_failed`` if some failed, else ``ok``."""
+    if not statuses:
+        return "ok"
+    failed = sum(1 for st in statuses if st == BLOCK_STATUS_FAILED)
+    if failed == 0:
+        return "ok"
+    if failed >= len(statuses):
+        return "failed"
+    return "partial_failed"
+
+
 def compute_geometry_flags(page_blocks: List[Dict[str, Any]]) -> None:
     """Set ``geometry_flags`` on all blocks of one page (in place; marker only).
 
@@ -585,7 +648,12 @@ def build_ir(
     if not caps.get("cell_bbox", True):
         cells = False
     caps["polygon"] = bool(polygons)
+    caps["block_polygon"] = bool(polygons)
     caps["cell_bbox"] = bool(cells)
+    chart_enabled = bool(caps.get("chart_to_table"))
+    seal_enabled = bool(caps.get("seal"))
+    block_status_counts: Dict[str, int] = {}
+    page_status_counts: Dict[str, int] = {}
     line_records = line_records or {}
     line_enabled = bool(line_polys or line_records)
     line_stats_total = {
@@ -611,14 +679,14 @@ def build_ir(
     for page in pages:
         res = unwrap_result(page.raw)
         page_index = page.index
-        ir_pages.append(
-            {
-                "index": page_index,
-                "width": int(page.width),
-                "height": int(page.height),
-                "image": page.image,
-            }
-        )
+        page_entry: Dict[str, Any] = {
+            "index": page_index,
+            "width": int(page.width),
+            "height": int(page.height),
+            "image": page.image,
+            "status": "ok",
+        }
+        ir_pages.append(page_entry)
 
         parsing = res.get("parsing_res_list")
         if not isinstance(parsing, list):
@@ -716,6 +784,12 @@ def build_ir(
                 "parent_table": None,
                 "confidence": scores[n] if n < len(scores) else None,
                 "image_path": image_path,
+                "status": block_status_for(
+                    block_type,
+                    source_label,
+                    chart_enabled=chart_enabled,
+                    seal_enabled=seal_enabled,
+                ),
                 "geometry_flags": [],
             }
             page_blocks.append(block)
@@ -735,6 +809,10 @@ def build_ir(
                         crop_bbox = record.get("crop_bbox_px") or [0, 0]
                         rot_meta = record.get("rotation") if isinstance(record.get("rotation"), dict) else {}
                         rot_steps = rot_meta.get("steps") or []
+                        rec_engine = record.get("ocr_engine") or (options or {}).get("ocr_engine")
+                        if rec_engine not in ("ppocrv4", "ppocrv6"):
+                            rec_engine = None
+                        conf_source = f"{rec_engine}_rec" if rec_engine else None
                         cell_res = build_rotated_table_cells(
                             tid,
                             page_index,
@@ -743,6 +821,7 @@ def build_ir(
                             crop_offset=(crop_bbox[0], crop_bbox[1]),
                             page_width=page.width,
                             page_height=page.height,
+                            confidence_source=conf_source,
                         )
                         if cell_res["ok"]:
                             table_html = cell_res["html"]
@@ -798,6 +877,15 @@ def build_ir(
         # Marker only (item 19): flag text-like blocks whose bbox is shorter
         # than their multi-line content.  Never modifies bbox/polygon.
         compute_geometry_flags(page_blocks)
+
+        # Block/page status (issue #8 B1): approximation for the 1.8 whole-page
+        # flow (skipped_* per label + enabled recognizers; no per-block retry).
+        page_status = page_status_from_block_statuses([b.get("status", "ok") for b in page_blocks])
+        page_entry["status"] = page_status
+        page_status_counts[page_status] = page_status_counts.get(page_status, 0) + 1
+        for b in page_blocks:
+            st = b.get("status", "ok")
+            block_status_counts[st] = block_status_counts.get(st, 0) + 1
 
         # Optional line-level polygons (item 25 POC, --line-polys): attribute
         # PP-StructureV3 dt_polys lines to text-like blocks (extension field
@@ -859,6 +947,10 @@ def build_ir(
             "cell_count": len(all_cells),
         },
         "warnings": warnings,
+        "status_counts": {
+            "blocks": dict(sorted(block_status_counts.items())),
+            "pages": dict(sorted(page_status_counts.items())),
+        },
     }
     if line_enabled:
         doc["line_polys"] = line_stats_total
@@ -868,6 +960,7 @@ def build_ir(
     caps = default_capabilities(**(capabilities or {}))
     if not polygons:
         caps["polygon"] = False
+        caps["block_polygon"] = False
     if not cells:
         caps["cell_bbox"] = False
 
