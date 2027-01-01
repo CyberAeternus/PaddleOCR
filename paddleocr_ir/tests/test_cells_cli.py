@@ -301,6 +301,12 @@ class TestCellsCliBehaviour(unittest.TestCase):
             self.assertEqual((main_res["page_width"], main_res["page_height"]), (320, 240))
 
 
+_SAMPLES_AVAILABLE = (SAMPLES_IR / "invoice1_cells_rot" / "ocr_ir.json").is_file() and (
+    SAMPLES_IR / "waybill1_cells_rot" / "ocr_ir.json"
+).is_file()
+
+
+@unittest.skipUnless(_SAMPLES_AVAILABLE, "requires local samples/ir (not committed to git)")
 class TestCellsCliMatchesAdapter(unittest.TestCase):
     """cells_cli on the real sample page images + table bboxes must reproduce ocr_ir table_cells."""
 
