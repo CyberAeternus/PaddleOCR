@@ -82,6 +82,109 @@ MIN_ORI_SCORE = 0.5  # orientation classifier confidence floor
 SUSPECT_QUALITY = 0.6  # chosen-orientation OCR quality below this triggers fallback
 CHOOSE_MARGIN = 0.15  # challenger must beat the incumbent by this much
 BASE_ANGLES = (0.0, 90.0, 180.0, 270.0)
+OCR_ENGINES = ("ppocrv4", "ppocrv6")
+OCR_ENGINE_MODELS = {
+    "ppocrv4": {
+        "text_detection": "PP-OCRv4_server_det",
+        "text_recognition": "PP-OCRv4_server_rec_doc",
+    },
+    "ppocrv6": {
+        "text_detection": "PP-OCRv6_medium_det",
+        "text_recognition": "PP-OCRv6_medium_rec",
+    },
+}
+
+
+DEFAULT_OCR_ENGINE = "ppocrv6"
+
+
+def normalize_ocr_engine_safe(value: Any) -> str:
+    """Normalise a manifest ``ocr_engine`` value (default/unknown -> ppocrv6)."""
+    val = str(value or DEFAULT_OCR_ENGINE).strip().lower() or DEFAULT_OCR_ENGINE
+    return val if val in OCR_ENGINES else DEFAULT_OCR_ENGINE
+
+
+def build_pipeline_kwargs(device: Optional[str], ocr_engine: str = DEFAULT_OCR_ENGINE) -> Dict[str, Any]:
+    """TableRecognitionPipelineV2 kwargs for the selected cell-text OCR engine.
+
+    ``ppocrv4`` leaves the pipeline defaults untouched (GeneralOCR:
+    PP-OCRv4_server_det + PP-OCRv4_server_rec_doc); ``ppocrv6`` passes
+    PaddleOCR 3.8's PP-OCRv6_medium_det / PP-OCRv6_medium_rec model names.
+    """
+    kwargs: Dict[str, Any] = {
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+        "use_layout_detection": False,
+    }
+    if device:
+        kwargs["device"] = device
+    eng = normalize_ocr_engine_safe(ocr_engine)
+    if eng == "ppocrv6":
+        kwargs["text_detection_model_name"] = OCR_ENGINE_MODELS["ppocrv6"]["text_detection"]
+        kwargs["text_recognition_model_name"] = OCR_ENGINE_MODELS["ppocrv6"]["text_recognition"]
+    return kwargs
+
+
+def build_slim_pipeline(device: Optional[str], ocr_engine: str = DEFAULT_OCR_ENGINE):
+    """Build a TableRecognitionV2-compatible pipeline without unused structure models.
+
+    PaddleX's ``_TableRecognitionPipelineV2`` eagerly loads SLANeXt_wired /
+    SLANeXt_wireless (~698 MB) even though the cells->HTML path
+    (``use_*_table_cells_trans_to_html=True``) never calls them.  This helper
+    instantiates the same internal pipeline class with a copy of the stock
+    ``table_recognition_v2`` config (layout detection / doc preprocessor off,
+    GeneralOCR det+rec set per ``ocr_engine``) and skips only the two SLANeXt
+    structure models.  Everything else (table classification, RT-DETR cell
+    detection, OCR, post-processing) runs through the unmodified PaddleX code,
+    so results are identical to ``TableRecognitionPipelineV2`` with the same
+    model settings.  Raises on any incompatible PaddleX version (caller falls
+    back to the public ``TableRecognitionPipelineV2``).
+    """
+    import copy
+
+    from paddlex.inference import load_pipeline_config
+    from paddlex.inference.pipelines.table_recognition.pipeline_v2 import (
+        _TableRecognitionPipelineV2,
+    )
+
+    eng = normalize_ocr_engine_safe(ocr_engine)
+    models = OCR_ENGINE_MODELS[eng]
+    cfg = copy.deepcopy(load_pipeline_config("table_recognition_v2"))
+    cfg["use_doc_preprocessor"] = False
+    cfg["use_layout_detection"] = False
+    cfg["use_ocr_model"] = True
+    ocr_cfg = cfg["SubPipelines"]["GeneralOCR"]["SubModules"]
+    ocr_cfg["TextDetection"]["model_name"] = models["text_detection"]
+    ocr_cfg["TextRecognition"]["model_name"] = models["text_recognition"]
+
+    class _SlimTableRecognitionPipeline(_TableRecognitionPipelineV2):
+        def create_model(self, config, **kwargs):
+            if config.get("model_name") in ("SLANeXt_wired", "SLANeXt_wireless"):
+                return None
+            return super().create_model(config, **kwargs)
+
+    kwargs: Dict[str, Any] = {}
+    if device:
+        kwargs["device"] = device
+    return _SlimTableRecognitionPipeline(cfg, **kwargs)
+
+
+def build_table_pipeline(device: Optional[str], ocr_engine: str = DEFAULT_OCR_ENGINE):
+    """Return ``(pipeline, impl)``: slim component pipeline if possible, else public V2."""
+    eng = normalize_ocr_engine_safe(ocr_engine)
+    try:
+        pipe = build_slim_pipeline(device, eng)
+        return pipe, "slim_components"
+    except Exception as exc:  # noqa: BLE001 - fall back to the public pipeline
+        print(
+            f"[table_worker] warning: slim pipeline unavailable ({type(exc).__name__}: {exc}); "
+            "falling back to TableRecognitionPipelineV2",
+            file=sys.stderr,
+            flush=True,
+        )
+        from paddleocr import TableRecognitionPipelineV2
+
+        return TableRecognitionPipelineV2(**build_pipeline_kwargs(device, eng)), "table_recognition_v2"
 
 
 def to_jsonable(obj: Any) -> Any:
@@ -375,86 +478,118 @@ def _process_table(
     return record, stats
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv:
-        print("usage: table_worker.py <manifest.json>", file=sys.stderr)
-        return 2
-    manifest_path = Path(argv[0])
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-    tables = manifest.get("tables") or []
-    stats_path = manifest.get("stats_path")
-    device = manifest.get("device")
-
-    stats: Dict[str, Any] = {
+def _new_stats(ocr_engine: str) -> Dict[str, Any]:
+    return {
         "init_seconds": None,
         "orientation_model_init_seconds": None,
+        "pipeline_impl": None,
+        "ocr_engine": ocr_engine,
+        "ocr_models": dict(OCR_ENGINE_MODELS[ocr_engine]),
         "tables": [],
         "gpu_peak_mem_mb": None,
         "error": None,
     }
 
-    def write_stats() -> None:
-        if stats_path:
-            try:
-                Path(stats_path).parent.mkdir(parents=True, exist_ok=True)
-                with open(stats_path, "w", encoding="utf-8") as f:
-                    json.dump(stats, f, ensure_ascii=False, indent=2)
-            except OSError:
-                pass
 
+def _write_json(path: Optional[Any], obj: Any) -> None:
+    if not path:
+        return
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+class _WorkerState:
+    """Cached pipelines + orientation classifier (used by --serve and one-shot)."""
+
+    def __init__(self, device: Optional[str] = None) -> None:
+        self.device = device
+        self.pipelines: Dict[str, Dict[str, Any]] = {}
+        self.orient: Optional[_OrientationClassifier] = None
+        self.orient_tried = False
+        self.orient_init_seconds: Optional[float] = None
+        self.orient_note: Optional[str] = None
+
+    def get_pipeline(self, ocr_engine: str) -> Tuple[Any, float, str, bool]:
+        """Return ``(pipe, init_seconds, impl, cached)`` for ``ocr_engine``."""
+        ent = self.pipelines.get(ocr_engine)
+        if ent is not None:
+            return ent["pipe"], float(ent["init_seconds"]), ent["impl"], True
+        t0 = time.time()
+        pipe, impl = build_table_pipeline(self.device, ocr_engine)
+        dt = round(time.time() - t0, 3)
+        self.pipelines[ocr_engine] = {"pipe": pipe, "init_seconds": dt, "impl": impl}
+        return pipe, dt, impl, False
+
+    def get_orient(self) -> Optional[_OrientationClassifier]:
+        if not self.orient_tried:
+            self.orient_tried = True
+            try:
+                t0 = time.time()
+                self.orient = _OrientationClassifier(device=self.device)
+                self.orient_init_seconds = round(time.time() - t0, 3)
+            except Exception as exc:  # noqa: BLE001
+                self.orient = None
+                self.orient_note = f"{type(exc).__name__}: {exc}"
+                print(
+                    f"[table_worker] warning: orientation classifier unavailable ({self.orient_note}); "
+                    "using multi-direction fallback",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return self.orient
+
+
+def _run_tables(
+    manifest: Dict[str, Any],
+    state: _WorkerState,
+    *,
+    log=print,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Process all tables of a manifest; returns ``(records_by_id, stats)``."""
+    tables = manifest.get("tables") or []
+    stats_path = manifest.get("stats_path")
+    raw_ocr_engine = manifest.get("ocr_engine")
+    ocr_engine = normalize_ocr_engine_safe(raw_ocr_engine)
+    if raw_ocr_engine is not None and str(raw_ocr_engine).strip().lower() not in OCR_ENGINES:
+        print(
+            f"[table_worker] warning: unknown ocr_engine {raw_ocr_engine!r}, using {ocr_engine}",
+            file=sys.stderr,
+            flush=True,
+        )
+    stats = _new_stats(ocr_engine)
+    records: Dict[str, Any] = {}
     if not tables:
-        write_stats()
-        return 0
+        _write_json(stats_path, stats)
+        return records, stats
 
     sampler = _GpuSampler(interval=1.0)
     sampler.start()
     tmpdir_obj = tempfile.TemporaryDirectory(prefix="paddleocr_ir_tables_")
     tmpdir = Path(tmpdir_obj.name)
     try:
-        t0 = time.time()
-        from paddleocr import TableRecognitionPipelineV2
-
-        kwargs: Dict[str, Any] = {
-            "use_doc_orientation_classify": False,
-            "use_doc_unwarping": False,
-            "use_layout_detection": False,
-        }
-        if device:
-            kwargs["device"] = device
-        pipe = TableRecognitionPipelineV2(**kwargs)
-        stats["init_seconds"] = round(time.time() - t0, 3)
-
-        # Orientation classifier (PP-LCNet_x1_0_doc_ori).  Non-fatal: without it
-        # the worker falls back to the 0/90/180/270 multi-direction scoring.
-        orient: Optional[_OrientationClassifier] = None
-        try:
-            t0 = time.time()
-            orient = _OrientationClassifier(device=device)
-            stats["orientation_model_init_seconds"] = round(time.time() - t0, 3)
-        except Exception as exc:  # noqa: BLE001
-            print(
-                f"[table_worker] warning: orientation classifier unavailable ({type(exc).__name__}: {exc}); "
-                "using multi-direction fallback",
-                file=sys.stderr,
-                flush=True,
+        pipe, init_s, impl, cached = state.get_pipeline(ocr_engine)
+        stats["init_seconds"] = init_s
+        stats["pipeline_impl"] = impl
+        stats["pipeline_cached"] = cached
+        orient = state.get_orient()
+        stats["orientation_model_init_seconds"] = state.orient_init_seconds
+        if not cached:
+            log(
+                f"[table_worker] pipeline ready in {init_s}s ({impl}; ocr={ocr_engine}; "
+                f"orientation model: {'ok' if orient else 'unavailable'})"
             )
-            orient = None
-        print(
-            f"[table_worker] pipeline ready in {stats['init_seconds']}s "
-            f"(orientation model: {'ok' if orient else 'unavailable'})",
-            flush=True,
-        )
-
         for item in tables:
             record, entry = _process_table(item, pipe, orient, tmpdir)
+            records[str(item.get("table_id"))] = record
             raw_path = Path(item["raw_path"])
             raw_path.parent.mkdir(parents=True, exist_ok=True)
             with open(raw_path, "w", encoding="utf-8") as f:
                 json.dump(record, f, ensure_ascii=False)
             stats["tables"].append(entry)
-            rot = record.get("rotation") or {}
             print(
                 f"[table_worker] {entry['table_id']}: {entry['n_cell_boxes']} cell boxes, "
                 f"rotation={entry['rotation_deg']}deg ({entry['rotation_source']}), "
@@ -466,19 +601,147 @@ def main(argv: Optional[List[str]] = None) -> int:
         stats["error"] = f"{type(exc).__name__}: {exc}"
         traceback.print_exc()
         print(f"[table_worker] FATAL: {stats['error']}", file=sys.stderr, flush=True)
-        return_code = 1
-    else:
-        return_code = 0
+        _write_json(stats_path, {**stats, "gpu_peak_mem_mb": sampler.peak_mb()})
+        sampler = None  # type: ignore[assignment]
+        raise
     finally:
-        sampler.stop()
-        sampler.join(timeout=2)
-        stats["gpu_peak_mem_mb"] = sampler.peak_mb()
-        write_stats()
-        try:
-            tmpdir_obj.cleanup()
-        except Exception:
-            pass
-    return return_code
+        if sampler is not None:
+            sampler.stop()
+            sampler.join(timeout=2)
+            stats["gpu_peak_mem_mb"] = sampler.peak_mb()
+            _write_json(stats_path, stats)
+            try:
+                tmpdir_obj.cleanup()
+            except Exception:
+                pass
+    return records, stats
+
+
+# ---------------------------------------------------------------------------
+# persistent worker mode (--serve): POST /run {manifest}; GET /health
+# ---------------------------------------------------------------------------
+def _serve(host: str, port: int, device: Optional[str], log=print) -> int:
+    import uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = _WorkerState(device=device)
+    lock = threading.Lock()
+    log(f"[table_worker] serving on http://{host}:{port} (device={device or 'default'})")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):  # quiet default access log
+            return
+
+        def _send(self, code: int, obj: Dict[str, Any]) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path.rstrip("/") in ("/health", "/healthz"):
+                self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "service": "paddleocr_ir.table_worker",
+                        "pid": __import__("os").getpid(),
+                        "device": device,
+                        "ocr_engines": sorted(OCR_ENGINES),
+                        "loaded_engines": sorted(state.pipelines.keys()),
+                        "pipeline_impl": {
+                            k: v.get("impl") for k, v in state.pipelines.items()
+                        },
+                    },
+                )
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):  # noqa: N802
+            if self.path.rstrip("/") != "/run":
+                self._send(404, {"error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                manifest = json.loads(raw.decode("utf-8"))
+                if not isinstance(manifest, dict):
+                    raise ValueError("manifest must be a JSON object")
+                request_id = str(manifest.get("request_id") or uuid.uuid4().hex[:8])
+            except Exception as exc:  # noqa: BLE001
+                self._send(400, {"ok": False, "error": f"bad request: {exc}"})
+                return
+            t0 = time.time()
+            with lock:
+                try:
+                    records, stats = _run_tables(manifest, state, log=log)
+                except Exception as exc:  # noqa: BLE001
+                    self._send(
+                        500,
+                        {
+                            "ok": False,
+                            "request_id": request_id,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "stats": {"error": f"{type(exc).__name__}: {exc}"},
+                        },
+                    )
+                    return
+            wall = round(time.time() - t0, 3)
+            stats["wall_seconds"] = wall
+            stats["request_id"] = request_id
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "request_id": request_id,
+                    "records": records,
+                    "stats": stats,
+                    "wall_seconds": wall,
+                },
+            )
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        print(
+            "usage: table_worker.py <manifest.json>\n"
+            "       table_worker.py --serve [--host 127.0.0.1] [--port 18621] [--device gpu:0]",
+            file=sys.stderr,
+        )
+        return 2
+    if argv[0] in ("--serve", "serve"):
+        import argparse
+
+        ap = argparse.ArgumentParser(prog="table_worker.py --serve")
+        ap.add_argument("--serve", action="store_true")
+        ap.add_argument("--host", default="127.0.0.1")
+        ap.add_argument("--port", type=int, default=18621)
+        ap.add_argument("--device", default=None)
+        args = ap.parse_args(argv)
+        return _serve(args.host, args.port, args.device)
+    manifest_path = Path(argv[0])
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    state = _WorkerState(device=manifest.get("device"))
+    try:
+        _run_tables(manifest, state)
+    except Exception:  # noqa: BLE001 - already logged/written
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,6 +37,16 @@ TABLE_CROP_PAD = 8
 DEFAULT_MODELS = {
     "layout_detection": "PP-DocLayoutV4",
     "vl_recognition": "PaddleOCR-VL-1.8-0.9B",
+}
+
+DEFAULT_BACKEND = {
+    "id": "paddleocr_vl",
+    "profile": "v1.8",
+    "engine": "unknown",
+    "device": None,
+    "vl_backend": None,
+    "version": "unknown",
+    "models": {},
 }
 
 
@@ -362,8 +374,108 @@ class _GpuSampler(threading.Thread):
 # ---------------------------------------------------------------------------
 # pipeline creation
 # ---------------------------------------------------------------------------
-def _detect_engine(pipeline) -> str:
-    """Best-effort detection of the VL recognition engine actually in use."""
+# Inference engine / VL backend options accepted by PaddleOCR 3.8
+# (mirrors paddleocr._common_args.SUPPORTED_INFERENCE_ENGINE_LIST and
+# paddleocr._pipelines.paddleocr_vl._SUPPORTED_VL_BACKENDS).
+ALLOWED_ENGINES = (
+    "paddle",
+    "paddle_static",
+    "paddle_dynamic",
+    "transformers",
+    "onnxruntime",
+)
+ALLOWED_VL_BACKENDS = (
+    "native",
+    "vllm-server",
+    "sglang-server",
+    "fastdeploy-server",
+    "mlx-vlm-server",
+    "llama-cpp-server",
+)
+
+# OCR models used for table-cell text recognition inside the table worker.
+# "ppocrv4" keeps the TableRecognitionV2 pipeline default (PP-OCRv4_server_det +
+# PP-OCRv4_server_rec_doc); "ppocrv6" swaps in PaddleOCR 3.8's PP-OCRv6 pair.
+ALLOWED_OCR_ENGINES = ("ppocrv4", "ppocrv6")
+OCR_ENGINE_MODELS = {
+    "ppocrv4": {
+        "text_detection": "PP-OCRv4_server_det",
+        "text_recognition": "PP-OCRv4_server_rec_doc",
+    },
+    "ppocrv6": {
+        "text_detection": "PP-OCRv6_medium_det",
+        "text_recognition": "PP-OCRv6_medium_rec",
+    },
+}
+
+
+OCR_ENGINE_DEFAULT = "ppocrv6"
+
+
+def normalize_ocr_engine(ocr_engine: Optional[str]) -> str:
+    """Validate ``--ocr-engine``; default (None/empty) is ppocrv6; raises ValueError (CLI -> exit 1)."""
+    val = (str(ocr_engine).strip().lower() if ocr_engine is not None else "") or OCR_ENGINE_DEFAULT
+    if val not in ALLOWED_OCR_ENGINES:
+        raise ValueError(
+            f"invalid --ocr-engine {ocr_engine!r}; supported values: {', '.join(ALLOWED_OCR_ENGINES)}"
+        )
+    return val
+
+
+def normalize_device(device: Optional[str]) -> Optional[str]:
+    """Normalise a Paddle device string for the ``backend.device`` record.
+
+    ``gpu`` / ``GPU`` -> ``gpu:0`` (Paddle's implicit first GPU); ``cpu`` stays
+    ``cpu``; explicit ``gpu:N`` (and other device types such as ``xpu``,
+    ``npu``, ``metax_gpu``) are kept as given (lower-cased, whitespace
+    stripped).  ``None`` / empty -> ``None``.
+    """
+    if device is None:
+        return None
+    text = str(device).strip().lower()
+    if not text:
+        return None
+    if text in ("gpu", "cuda"):
+        return "gpu:0"
+    return text
+
+
+def validate_engine_args(
+    engine: Optional[str] = None,
+    vl_backend: Optional[str] = None,
+    vl_server_url: Optional[str] = None,
+    device: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """Validate and normalise ``--engine`` / ``--vl-backend`` / ``--vl-server-url`` / ``--device``.
+
+    Raises ``ValueError`` on invalid values (CLI turns this into exit 1).
+    """
+    eng = (str(engine).strip() if engine is not None else "") or "paddle"
+    if eng not in ALLOWED_ENGINES:
+        raise ValueError(
+            f"invalid --engine {engine!r}; supported values: {', '.join(ALLOWED_ENGINES)}"
+        )
+    vb = (str(vl_backend).strip() if vl_backend is not None else "") or "native"
+    if vb not in ALLOWED_VL_BACKENDS:
+        raise ValueError(
+            f"invalid --vl-backend {vl_backend!r}; supported values: {', '.join(ALLOWED_VL_BACKENDS)}"
+        )
+    url = str(vl_server_url).strip() if vl_server_url is not None else ""
+    if vb != "native" and not url:
+        raise ValueError(
+            f"--vl-backend {vb} requires --vl-server-url (e.g. http://127.0.0.1:8118/v1)"
+        )
+    dev = normalize_device(device)
+    return {
+        "engine": eng,
+        "vl_backend": vb,
+        "vl_server_url": url or None,
+        "device": dev,
+    }
+
+
+def _detect_vl_backend(pipeline, fallback: str = "native") -> str:
+    """Best-effort detection of the VL recognition backend from the pipeline config."""
     try:
         cfg = getattr(pipeline, "_merged_paddlex_config", None)
         if cfg is not None:
@@ -371,12 +483,19 @@ def _detect_engine(pipeline) -> str:
             genai = vl.get("genai_config") or {}
             backend = genai.get("backend")
             if backend:
-                if backend == "native" or genai.get("server_url") is None:
-                    return "native" if backend == "native" else str(backend)
-                return "vllm-server" if "vllm" in str(backend) else str(backend)
+                return str(backend)
     except Exception:
         pass
-    return "native"
+    return fallback
+
+
+def _default_device() -> Optional[str]:
+    try:
+        from paddlex.utils.device import get_default_device
+
+        return str(get_default_device())
+    except Exception:
+        return None
 
 
 def _detect_models(pipeline) -> Dict[str, Any]:
@@ -406,6 +525,10 @@ def _make_pipeline(
     seal: Optional[bool] = None,
     deform: Optional[bool] = None,
     device: Optional[str] = None,
+    engine: Optional[str] = None,
+    vl_backend: Optional[str] = None,
+    vl_server_url: Optional[str] = None,
+    vl_api_model_name: Optional[str] = None,
 ):
     from paddleocr import PaddleOCRVL
 
@@ -418,10 +541,28 @@ def _make_pipeline(
         kwargs["use_layout_deform"] = deform
     if device:
         kwargs["device"] = device
+    if engine:
+        kwargs["engine"] = engine
+    # Non-native VL backends (vllm-server / sglang-server / ...) are forwarded
+    # to PaddleOCRVL's vl_rec_* arguments; "native" is PaddleOCR's default and
+    # is not passed explicitly.
+    if vl_backend and vl_backend != "native":
+        kwargs["vl_rec_backend"] = vl_backend
+        if vl_server_url:
+            kwargs["vl_rec_server_url"] = vl_server_url
+        if vl_api_model_name:
+            kwargs["vl_rec_api_model_name"] = vl_api_model_name
     return PaddleOCRVL(**kwargs)
 
 
-def _backend_info(pipeline, pipeline_version: str) -> Dict[str, Any]:
+def _backend_info(
+    pipeline,
+    pipeline_version: str,
+    *,
+    engine: Optional[str] = None,
+    device: Optional[str] = None,
+    vl_backend: Optional[str] = None,
+) -> Dict[str, Any]:
     info = dict(DEFAULT_BACKEND)
     info["profile"] = pipeline_version
     try:
@@ -430,7 +571,21 @@ def _backend_info(pipeline, pipeline_version: str) -> Dict[str, Any]:
         info["version"] = f"paddleocr {getattr(_po, '__version__', 'unknown')}"
     except Exception:
         pass
-    info["engine"] = _detect_engine(pipeline)
+    # engine: PaddleX inference engine actually used (paddle / transformers / ...)
+    common = getattr(pipeline, "_common_args", None)
+    common = common if isinstance(common, dict) else {}
+    actual_engine = common.get("engine") or engine or "paddle"
+    info["engine"] = str(actual_engine)
+    # device: resolved device (user value, else PaddleOCR default)
+    resolved_device = normalize_device(common.get("device") or device)
+    if not resolved_device:
+        resolved_device = normalize_device(_default_device())
+    info["device"] = str(resolved_device) if resolved_device else "unknown"
+    # vl_backend: VL recognition backend (native or an external inference server)
+    if vl_backend:
+        info["vl_backend"] = str(vl_backend)
+    else:
+        info["vl_backend"] = _detect_vl_backend(pipeline, "native")
     info["models"] = _detect_models(pipeline)
     return info
 
@@ -520,25 +675,138 @@ def prepare_table_crops(
     return manifest_tables
 
 
+TABLE_WORKER_DEFAULT_URL = "http://127.0.0.1:18621"
+
+
+def table_worker_health(url: str, timeout: float = 1.0) -> bool:
+    """Return True when a ``table_worker.py --serve`` instance answers /health."""
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            if getattr(resp, "status", 200) != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+        return isinstance(data, dict) and data.get("status") == "ok"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def resolve_table_worker_url(
+    table_worker_url: Optional[str], log=print
+) -> Optional[str]:
+    """Resolve ``--table-worker-url`` (None/'spawn' -> None, 'auto' -> probe default)."""
+    raw = str(table_worker_url or "").strip()
+    if not raw or raw.lower() in ("0", "off", "false", "no", "spawn", "subprocess"):
+        return None
+    if raw.lower() == "auto":
+        if table_worker_health(TABLE_WORKER_DEFAULT_URL):
+            return TABLE_WORKER_DEFAULT_URL
+        return None
+    base = raw.rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        base = "http://" + base
+    if table_worker_health(base):
+        return base
+    log(
+        f"[paddleocr_ir] warning: persistent table worker at {base} is not reachable; "
+        "falling back to spawning table_worker subprocess"
+    )
+    return None
+
+
+def _run_table_recognition_remote(
+    base_url: str,
+    manifest: Dict[str, Any],
+    manifest_tables: List[Dict[str, Any]],
+    stats_path: Path,
+    timeout: int,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    body = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/run",
+        data=body,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise RuntimeError(f"table worker error: {(data or {}).get('error')}")
+    records: Dict[str, Dict[str, Any]] = {}
+    raw_records = data.get("records")
+    if isinstance(raw_records, dict):
+        for k, v in raw_records.items():
+            if isinstance(v, dict):
+                records[str(k)] = v
+    if not records:
+        for item in manifest_tables:
+            p = Path(item["raw_path"])
+            if p.is_file():
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        records[item["table_id"]] = json.load(f)
+                except (OSError, ValueError):
+                    pass
+    stats: Dict[str, Any] = {}
+    if isinstance(data.get("stats"), dict):
+        stats = dict(data["stats"])
+    elif stats_path.is_file():
+        try:
+            with open(stats_path, "r", encoding="utf-8") as f:
+                stats = json.load(f)
+        except (OSError, ValueError):
+            stats = {}
+    stats["wall_seconds"] = round(time.time() - t0, 3)
+    stats["worker_mode"] = "persistent_http"
+    stats["worker_url"] = base_url
+    return records, stats
+
+
 def run_table_recognition(
     manifest_tables: List[Dict[str, Any]],
     raw_dir: Path,
     *,
     device: Optional[str] = None,
+    ocr_engine: str = OCR_ENGINE_DEFAULT,
     timeout: int = 3600,
+    worker_url: Optional[str] = None,
     log=print,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
-    """Run the table-recognition worker subprocess; return (records, stats)."""
+    """Run table recognition via a persistent worker (if configured) or subprocess.
+
+    ``worker_url``: persistent ``table_worker.py --serve`` base URL, ``"auto"``
+    (probe ``http://127.0.0.1:18621/health``), or None/"" to spawn a subprocess.
+    If the persistent worker is unreachable, falls back to the subprocess.
+    """
     raw_dir = Path(raw_dir)
     manifest_path = raw_dir / "table_manifest.json"
     stats_path = raw_dir / "table_run_stats.json"
+    ocr_engine = normalize_ocr_engine(ocr_engine)
     manifest = {
         "tables": manifest_tables,
         "device": device,
+        "ocr_engine": ocr_engine,
+        "ocr_models": OCR_ENGINE_MODELS.get(ocr_engine),
         "stats_path": str(stats_path.resolve()),
     }
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
+    resolved_url = resolve_table_worker_url(worker_url, log=log)
+    if resolved_url and manifest_tables:
+        log(
+            f"[paddleocr_ir] table recognition (persistent worker): "
+            f"{len(manifest_tables)} table(s) @ {resolved_url} ..."
+        )
+        try:
+            return _run_table_recognition_remote(
+                resolved_url, manifest, manifest_tables, stats_path, timeout
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                f"[paddleocr_ir] warning: persistent table worker failed ({type(exc).__name__}: {exc}); "
+                "falling back to spawning table_worker subprocess"
+            )
     worker = Path(__file__).resolve().with_name("table_worker.py")
     cmd = [sys.executable, str(worker), str(manifest_path)]
     log(
@@ -587,6 +855,86 @@ def run_table_recognition(
         except (OSError, ValueError):
             stats = {}
     stats["wall_seconds"] = round(time.time() - t0, 3)
+    stats["worker_mode"] = "subprocess"
+    return records, stats
+
+
+def run_line_recognition(
+    page_infos: List[Dict[str, Any]],
+    raw_dir: Path,
+    *,
+    device: Optional[str] = None,
+    timeout: int = 3600,
+    log=print,
+) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, Any]]:
+    """Run the PP-StructureV3 line-box worker subprocess; return (records, stats).
+
+    ``page_infos``: ``[{"page_index", "image", "width", "height"}, ...]``.
+    Records are keyed by page index (content of ``raw/line_p<idx>.json``).
+    """
+    raw_dir = Path(raw_dir)
+    manifest_path = raw_dir / "line_manifest.json"
+    stats_path = raw_dir / "line_run_stats.json"
+    manifest = {
+        "device": device,
+        "out_dir": str(raw_dir.resolve()),
+        "stats_path": str(stats_path.resolve()),
+        "ocr_det": "PP-OCRv6_medium_det",
+        "ocr_rec": "PP-OCRv6_medium_rec",
+        "pages": page_infos,
+    }
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    worker = Path(__file__).resolve().with_name("line_worker.py")
+    cmd = [sys.executable, str(worker), str(manifest_path)]
+    log(
+        f"[paddleocr_ir] line polys (PP-StructureV3 subprocess): "
+        f"{len(page_infos)} page(s) ..."
+    )
+    t0 = time.time()
+    proc = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"[paddleocr_ir] warning: line worker failed to run: {exc}")
+    if proc is not None:
+        for line in (proc.stderr or "").splitlines():
+            if line.startswith("[line_worker]"):
+                log(line)
+            elif proc.returncode != 0 and line.strip():
+                log(f"[line_worker][stderr] {line}")
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("[line_worker]"):
+                log(line)
+        if proc.returncode != 0:
+            log(f"[paddleocr_ir] warning: line worker exited with code {proc.returncode}")
+    records: Dict[int, Dict[str, Any]] = {}
+    for item in page_infos:
+        p = raw_dir / f"line_p{int(item['page_index'])}.json"
+        if not p.is_file():
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                rec = json.load(f)
+            if isinstance(rec, dict):
+                records[int(item["page_index"])] = rec
+        except (OSError, ValueError) as exc:
+            log(f"[paddleocr_ir] warning: could not read {p}: {exc}")
+    stats: Dict[str, Any] = {}
+    if stats_path.is_file():
+        try:
+            with open(stats_path, "r", encoding="utf-8") as f:
+                stats = json.load(f)
+        except (OSError, ValueError):
+            stats = {}
+    stats["wall_seconds"] = round(time.time() - t0, 3)
     return records, stats
 
 
@@ -621,9 +969,16 @@ def run_pipeline(
     seal: Optional[bool] = None,
     deform: Optional[bool] = None,
     device: Optional[str] = None,
+    engine: Optional[str] = "paddle",
+    vl_backend: Optional[str] = "native",
+    vl_server_url: Optional[str] = None,
+    vl_api_model_name: Optional[str] = None,
     crop_images: bool = True,
     cells: bool = True,
     polygons: bool = True,
+    ocr_engine: str = OCR_ENGINE_DEFAULT,
+    line_polys: bool = False,
+    table_worker_url: Optional[str] = None,
     stats_path: Optional[Path] = None,
     log=print,
 ) -> Dict[str, Any]:
@@ -635,6 +990,19 @@ def run_pipeline(
     output_dir = Path(output_dir).resolve()
     if not input_path.exists():
         raise FileNotFoundError(f"input file not found: {input_path}")
+
+    # engine / device / VL backend validation (raises ValueError -> CLI exit 1)
+    engine_opts = validate_engine_args(engine, vl_backend, vl_server_url, device)
+    engine = engine_opts["engine"]
+    vl_backend = engine_opts["vl_backend"]
+    vl_server_url = engine_opts["vl_server_url"]
+    device = engine_opts["device"]
+    ocr_engine = normalize_ocr_engine(ocr_engine)
+    if vl_backend != "native":
+        log(
+            f"[paddleocr_ir] VL recognition backend: {vl_backend} @ {vl_server_url} "
+            f"(engine={engine}, device={device or 'default'})"
+        )
 
     t_start = time.time()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -656,13 +1024,28 @@ def run_pipeline(
     # ---- 2. pipeline init ---------------------------------------------
     t_init0 = time.time()
     pipeline = _make_pipeline(
-        pipeline_version, chart=chart, seal=seal, deform=deform, device=device
+        pipeline_version,
+        chart=chart,
+        seal=seal,
+        deform=deform,
+        device=device,
+        engine=engine,
+        vl_backend=vl_backend,
+        vl_server_url=vl_server_url,
+        vl_api_model_name=vl_api_model_name,
     )
     t_init = time.time() - t_init0
-    backend = _backend_info(pipeline, pipeline_version)
+    backend = _backend_info(
+        pipeline,
+        pipeline_version,
+        engine=engine,
+        device=device,
+        vl_backend=vl_backend,
+    )
     log(
         f"[paddleocr_ir] pipeline ready in {t_init:.2f}s "
-        f"(engine={backend['engine']}, version={backend['version']})"
+        f"(engine={backend['engine']}, device={backend['device']}, "
+        f"vl_backend={backend['vl_backend']}, version={backend['version']})"
     )
 
     # resolved paddlex config for traceability
@@ -770,7 +1153,12 @@ def run_pipeline(
             _release_pipeline(pipeline)
             pipeline = None  # type: ignore[assignment]
             table_records, table_stats = run_table_recognition(
-                manifest_tables, raw_dir, device=device, log=log
+                manifest_tables,
+                raw_dir,
+                device=device,
+                ocr_engine=ocr_engine,
+                worker_url=table_worker_url,
+                log=log,
             )
             if table_stats:
                 log(
@@ -783,6 +1171,34 @@ def run_pipeline(
             log("[paddleocr_ir] no table blocks: table recognition skipped")
     else:
         log("[paddleocr_ir] cells disabled (--no-cells): table recognition skipped")
+
+    # ---- 4c. optional line-level boxes (--line-polys, PP-StructureV3) ----
+    line_records: Dict[int, Dict[str, Any]] = {}
+    line_stats: Optional[Dict[str, Any]] = None
+    if line_polys:
+        line_pages = [
+            {
+                "page_index": p.index,
+                "image": str(Path(p.image_abs_path).resolve()),
+                "width": int(p.width),
+                "height": int(p.height),
+            }
+            for p in page_results
+            if p.image_abs_path is not None
+        ]
+        if line_pages:
+            if pipeline is not None:
+                _release_pipeline(pipeline)
+                pipeline = None  # type: ignore[assignment]
+            line_records, line_stats = run_line_recognition(
+                line_pages, raw_dir, device=device, log=log
+            )
+            if line_stats:
+                log(
+                    f"[paddleocr_ir] line polys done: {len(line_records)}/{len(line_pages)} page(s), "
+                    f"wall {line_stats.get('wall_seconds')}s, "
+                    f"gpu_peak={line_stats.get('gpu_peak_mem_mb')} MB"
+                )
 
     # ---- 5. build + write IR ------------------------------------------
     # Capabilities reflect what actually ran in this invocation.
@@ -806,16 +1222,24 @@ def run_pipeline(
         table_records=table_records,
         cells=cells,
         polygons=polygons,
+        line_records=line_records,
+        line_polys=line_polys,
         options={
             "pages": pages,
             "dpi": dpi,
             "pipeline_version": pipeline_version,
+            "engine": engine,
+            "device": device,
+            "vl_backend": vl_backend,
             "use_chart_recognition": chart,
             "use_seal_recognition": seal,
             "use_layout_deform": deform,
             "postprocess_requested": postprocess,
             "cells_requested": cells,
             "polygons_requested": polygons,
+            "ocr_engine": ocr_engine,
+            "line_polys": bool(line_polys),
+            "table_worker_url": table_worker_url,
         },
     )
     write_outputs(ir, output_dir)
@@ -848,6 +1272,13 @@ def run_pipeline(
             {"table_id": tid, "file": f"raw/table_{tid}.json"}
             for tid in sorted(table_records)
         ],
+        "line_polys": {
+            "enabled": bool(line_polys),
+            "records": [
+                {"page": int(pi), "file": f"raw/line_p{int(pi)}.json"}
+                for pi in sorted(line_records)
+            ],
+        },
         "options": ir["doc"].get("options", {}),
     }
     with open(raw_dir / "meta.json", "w", encoding="utf-8") as f:
@@ -869,6 +1300,15 @@ def run_pipeline(
         "gpu_peak_mem_mb": sampler.peak_mb(),
         "gpu_mem_samples": sampler.samples,
         "engine": backend.get("engine"),
+        "device": backend.get("device"),
+        "vl_backend": backend.get("vl_backend"),
+        "ocr_engine": ocr_engine,
+        "ocr_models": OCR_ENGINE_MODELS.get(ocr_engine) if cells else None,
+        "line_polys": {
+            "enabled": bool(line_polys),
+            "summary": ir["doc"].get("line_polys"),
+            "worker": line_stats,
+        },
         "cells": {
             "enabled": bool(cells),
             "polygons_enabled": bool(polygons),
@@ -966,6 +1406,21 @@ def rebuild_from_raw(
     cells_meta = meta.get("cells") if isinstance(meta.get("cells"), dict) else {}
     cells_enabled = bool(cells_meta.get("enabled", bool(table_records)))
     polygons_enabled = bool(cells_meta.get("polygons_enabled", True))
+    line_meta = meta.get("line_polys") if isinstance(meta.get("line_polys"), dict) else {}
+    line_enabled = bool(line_meta.get("enabled", False))
+    line_records: Dict[int, Dict[str, Any]] = {}
+    for entry in line_meta.get("records") or []:
+        if not isinstance(entry, dict) or not entry.get("file"):
+            continue
+        lp = source_root / entry["file"]
+        if lp.is_file():
+            try:
+                with open(lp, "r", encoding="utf-8") as f:
+                    rec = json.load(f)
+                if isinstance(rec, dict):
+                    line_records[int(entry.get("page", rec.get("page", 0)))] = rec
+            except (OSError, ValueError):
+                pass
 
     ir = build_ir(
         page_results,
@@ -980,6 +1435,8 @@ def rebuild_from_raw(
         table_records=table_records,
         cells=cells_enabled,
         polygons=polygons_enabled,
+        line_records=line_records,
+        line_polys=line_enabled,
         options=(meta.get("options") or {}),
     )
     write_outputs(ir, output_dir)

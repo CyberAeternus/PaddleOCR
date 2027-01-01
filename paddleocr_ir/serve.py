@@ -79,6 +79,14 @@ def _run_parse(payload: Dict[str, Any]) -> Dict[str, Any]:
         cmd += ["--dpi", str(payload["dpi"])]
     if payload.get("device"):
         cmd += ["--device", str(payload["device"])]
+    if payload.get("engine"):
+        cmd += ["--engine", str(payload["engine"])]
+    if payload.get("vl_backend"):
+        cmd += ["--vl-backend", str(payload["vl_backend"])]
+    if payload.get("vl_server_url"):
+        cmd += ["--vl-server-url", str(payload["vl_server_url"])]
+    if payload.get("vl_api_model_name"):
+        cmd += ["--vl-api-model-name", str(payload["vl_api_model_name"])]
 
     t0 = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

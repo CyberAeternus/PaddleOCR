@@ -109,6 +109,36 @@ CROP_LABELS = frozenset({"image", "chart", "seal", "header_image", "footer_image
 # Common types treated as table-related for optional ``parent_table`` links.
 TABLE_CAPTION_TYPES = frozenset({"table_caption", "table_footnote"})
 
+# ---------------------------------------------------------------------------
+# geometry_flags (optional IR extension, item 19)
+# ---------------------------------------------------------------------------
+# Allowed values for ``blocks[].geometry_flags`` (extensible; unknown values are
+# rejected by schema validation).
+GEOMETRY_FLAG_BBOX_SHORTER_THAN_CONTENT = "bbox_shorter_than_content"
+ALLOWED_GEOMETRY_FLAGS = (GEOMETRY_FLAG_BBOX_SHORTER_THAN_CONTENT,)
+
+# Heuristic constants for ``bbox_shorter_than_content`` (200 DPI page pixel frame):
+#   * the block's content (``text``) has >= 2 non-empty lines (split on "\n"), AND
+#   * bbox height h = source_bbox_px[3] - source_bbox_px[1] satisfies
+#         h < 45 px   OR   h < (page median block bbox height) * 1.3
+# The flag is only computed for text-like blocks (type == "text", or raw
+# ``source_label`` in TEXT_LIKE_LABELS); formula/table/image/seal/chart/etc.
+# are never flagged.  It is a *marker only*: bbox/polygon are never modified.
+GEOMETRY_BBOX_SHORT_HEIGHT_PX = 45.0
+GEOMETRY_BBOX_MEDIAN_RATIO = 1.3
+TEXT_LIKE_LABELS = frozenset(
+    {
+        "text",
+        "vertical_text",
+        "content",
+        "abstract",
+        "algorithm",
+        "reference",
+        "reference_content",
+        "aside_text",
+    }
+)
+
 
 def normalize_label(raw_label: Optional[str]) -> Tuple[str, Optional[str]]:
     """Map a PaddleOCR-VL ``block_label`` to ``(type, sub_type)``.

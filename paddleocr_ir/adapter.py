@@ -6,15 +6,20 @@ the mapping logic can be unit-tested offline against saved raw result JSON.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .cells import build_rotated_table_cells, build_table_cells, normalize_angle, polygon_from_quad
 from .mapping import (
     CROP_TYPES,
+    GEOMETRY_BBOX_MEDIAN_RATIO,
+    GEOMETRY_BBOX_SHORT_HEIGHT_PX,
+    GEOMETRY_FLAG_BBOX_SHORTER_THAN_CONTENT,
+    TEXT_LIKE_LABELS,
     default_capabilities,
     is_crop_block,
     normalize_label,
@@ -156,6 +161,62 @@ def _synthesize_page_markdown(blocks: List[Dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
+def _block_height_px(block: Dict[str, Any]) -> Optional[float]:
+    b = block.get("source_bbox_px")
+    if isinstance(b, (list, tuple)) and len(b) == 4:
+        try:
+            return float(b[3]) - float(b[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def page_bbox_height_median(blocks: List[Dict[str, Any]]) -> Optional[float]:
+    """Median bbox height (px) over all blocks of one page that carry a bbox."""
+    heights = [h for h in (_block_height_px(b) for b in blocks) if h is not None]
+    if not heights:
+        return None
+    heights.sort()
+    n = len(heights)
+    if n % 2 == 1:
+        return heights[n // 2]
+    return (heights[n // 2 - 1] + heights[n // 2]) / 2.0
+
+
+def is_text_like_for_geometry(block_type: Optional[str], source_label: Optional[str]) -> bool:
+    """Text-like blocks eligible for geometry flags (formula/table/image etc. are not)."""
+    if block_type == "text":
+        return True
+    return (source_label or "").strip().lower() in TEXT_LIKE_LABELS
+
+
+def compute_geometry_flags(page_blocks: List[Dict[str, Any]]) -> None:
+    """Set ``geometry_flags`` on all blocks of one page (in place; marker only).
+
+    ``bbox_shorter_than_content``: text-like block with >= 2 non-empty content
+    lines (split on ``\\n``) whose bbox height ``h`` (200 DPI px) is
+    ``h < 45`` or ``h < page_median_block_height * 1.3``.  bbox/polygon are
+    never changed here.
+    """
+    median = page_bbox_height_median(page_blocks)
+    for block in page_blocks:
+        flags: List[str] = []
+        block["geometry_flags"] = flags
+        if not is_text_like_for_geometry(block.get("type"), block.get("source_label")):
+            continue
+        text = block.get("text") or ""
+        lines = [ln for ln in str(text).split("\n") if ln.strip()]
+        if len(lines) < 2:
+            continue
+        h = _block_height_px(block)
+        if h is None:
+            continue
+        if h < GEOMETRY_BBOX_SHORT_HEIGHT_PX or (
+            median is not None and h < median * GEOMETRY_BBOX_MEDIAN_RATIO
+        ):
+            flags.append(GEOMETRY_FLAG_BBOX_SHORTER_THAN_CONTENT)
+
+
 def _crop_image(
     image_abs: Path,
     bbox_px: List[int],
@@ -205,6 +266,279 @@ def _find_merged_info(
     return {}
 
 
+# ---------------------------------------------------------------------------
+# optional line-level polygons (item 25 POC, --line-polys)
+# ---------------------------------------------------------------------------
+LINE_POLY_MATCH_MIN_SIM = 0.7
+LINE_POLY_CONTAIN_MIN_LEN = 5
+
+
+def _alnum_lower(text: Optional[str]) -> str:
+    """Lower-case alphanumerics only (used to match block text lines to OCR lines)."""
+    return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
+
+
+def line_text_match_score(expected: Optional[str], candidate: Optional[str]) -> float:
+    """Similarity in [0, 1] between an expected block text line and an OCR line."""
+    a = _alnum_lower(expected)
+    b = _alnum_lower(candidate)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if (len(a) >= LINE_POLY_CONTAIN_MIN_LEN and a in b) or (
+        len(b) >= LINE_POLY_CONTAIN_MIN_LEN and b in a
+    ):
+        return 0.8 + 0.19 * (min(len(a), len(b)) / float(max(len(a), len(b))))
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _line_bbox_and_poly(poly: Any) -> Optional[Dict[str, Any]]:
+    """Return pixel bbox + points for one dt_poly (quad, >=3 points), else None."""
+    if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+        return None
+    pts: List[List[float]] = []
+    for pt in poly:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            continue
+        x, y = float(pt[0]), float(pt[1])
+        if x != x or y != y:  # NaN
+            continue
+        pts.append([x, y])
+    if len(pts) < 3:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return {"pts": pts, "bbox": [min(xs), min(ys), max(xs), max(ys)]}
+
+
+def _line_near_block(line_bbox: List[float], block_bbox: List[float]) -> bool:
+    """Heuristic spatial proximity between a text line and a block bbox (px)."""
+    lx0, ly0, lx1, ly1 = line_bbox
+    bx0, by0, bx1, by1 = block_bbox
+    bh = max(1.0, by1 - by0)
+    lh = max(1.0, ly1 - ly0)
+    vov = max(0.0, min(ly1, by1) - max(ly0, by0)) / max(1e-6, min(bh, lh))
+    hgap = max(0.0, bx0 - lx1, lx0 - bx1)
+    if vov >= 0.5 and hgap <= max(120.0, 3.0 * bh):
+        return True
+    hov = max(0.0, min(lx1, bx1) - max(lx0, bx0)) / max(1e-6, lx1 - lx0)
+    vgap = max(0.0, by0 - ly1, ly0 - by1)
+    if hov >= 0.5 and vgap <= max(60.0, 2.0 * bh):
+        return True
+    return False
+
+
+def attribute_line_polys(
+    page_blocks: List[Dict[str, Any]],
+    line_record: Dict[str, Any],
+    page_width: int,
+    page_height: int,
+) -> Dict[str, Any]:
+    """Attribute PP-StructureV3 line boxes (dt_polys) to text-like blocks of one page.
+
+    Pass 1: a line whose centre falls inside a text-like block bbox (or whose
+    area is >= 50% covered by it) belongs to that block.
+    Pass 2: for block text lines not covered by pass 1 (e.g. blocks whose bbox
+    only frames the first line), unassigned lines that are spatially adjacent
+    to the block bbox and whose OCR text matches the expected block text line
+    (``line_text_match_score >= LINE_POLY_MATCH_MIN_SIM``) are attributed.
+
+    Returns ``{"blocks": {block_id: {"polygons": [...], "line_indices": [...],
+    "line_texts": [...], "union_bbox_px": [x0,y0,x1,y1] | None}},
+    "stats": {...}}``.  Polygons are normalised ``[[x, y] * 4]`` (page frame).
+    """
+    blocks_out: Dict[str, Any] = {}
+    stats = {
+        "lines_total": 0,
+        "lines_valid": 0,
+        "lines_assigned_pass1": 0,
+        "lines_assigned_pass2": 0,
+        "lines_reassigned_pass2": 0,
+        "blocks_text_like": 0,
+        "blocks_with_lines": 0,
+    }
+    rec = line_record if isinstance(line_record, dict) else {}
+    raw_polys = rec.get("dt_polys_px") or []
+    raw_texts = rec.get("rec_texts") or []
+    img_w = float(rec.get("image_width") or page_width or 0)
+    img_h = float(rec.get("image_height") or page_height or 0)
+    pw = float(page_width or 0)
+    ph = float(page_height or 0)
+    stats["lines_total"] = len(raw_polys)
+    if pw <= 0 or ph <= 0:
+        return {"blocks": blocks_out, "stats": stats}
+    sx = pw / img_w if img_w > 0 else 1.0
+    sy = ph / img_h if img_h > 0 else 1.0
+
+    lines: List[Dict[str, Any]] = []
+    for i, poly in enumerate(raw_polys):
+        info = _line_bbox_and_poly(poly)
+        if info is None:
+            continue
+        pts = [[p[0] * sx, p[1] * sy] for p in info["pts"]]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        bbox = [min(xs), min(ys), max(xs), max(ys)]
+        text = raw_texts[i] if i < len(raw_texts) else ""
+        lines.append(
+            {
+                "idx": len(lines),
+                "src_idx": i,
+                "bbox": bbox,
+                "norm_poly": [[round(x / pw, 6), round(y / ph, 6)] for x, y in pts],
+                "text": str(text or ""),
+            }
+        )
+    stats["lines_valid"] = len(lines)
+
+    text_blocks: List[Dict[str, Any]] = []
+    for b in page_blocks:
+        bid = b.get("id")
+        bb = b.get("source_bbox_px")
+        if (
+            isinstance(bid, str)
+            and is_text_like_for_geometry(b.get("type"), b.get("source_label"))
+            and isinstance(bb, (list, tuple))
+            and len(bb) == 4
+        ):
+            text_blocks.append(b)
+            blocks_out[bid] = {"polygons": [], "line_indices": [], "line_texts": [], "union_bbox_px": None}
+    stats["blocks_text_like"] = len(text_blocks)
+
+    def _area(b: List[float]) -> float:
+        return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+    def _inter(a: List[float], b: List[float]) -> float:
+        return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(
+            0.0, min(a[3], b[3]) - max(a[1], b[1])
+        )
+
+    assigned: Dict[str, List[int]] = {b["id"]: [] for b in text_blocks}
+    owner: Dict[int, str] = {}
+
+    # Pass 1: containment / centre inside
+    for ln in lines:
+        lb = ln["bbox"]
+        cx = (lb[0] + lb[2]) / 2.0
+        cy = (lb[1] + lb[3]) / 2.0
+        cands: List[Tuple[float, str]] = []
+        for b in text_blocks:
+            bb = [float(v) for v in b["source_bbox_px"]]
+            if bb[0] - 1e-6 <= cx <= bb[2] + 1e-6 and bb[1] - 1e-6 <= cy <= bb[3] + 1e-6:
+                cands.append((_area(bb), b["id"]))
+        chosen: Optional[str] = None
+        if cands:
+            cands.sort()
+            chosen = cands[0][1]
+        else:
+            la = max(1e-6, _area(lb))
+            best = 0.0
+            for b in text_blocks:
+                bb = [float(v) for v in b["source_bbox_px"]]
+                frac = _inter(lb, bb) / la
+                if frac > best:
+                    best = frac
+                    chosen = b["id"]
+            if best < 0.5:
+                chosen = None
+        if chosen is not None and ln["idx"] not in owner:
+            owner[ln["idx"]] = chosen
+            assigned[chosen].append(ln["idx"])
+            stats["lines_assigned_pass1"] += 1
+
+    # Pass 2: recover lines outside the bbox (or inside another block whose own
+    # text does not claim the line) by text match + proximity.
+    expected_by_block: Dict[str, List[str]] = {}
+    for b in text_blocks:
+        expected_by_block[b["id"]] = [
+            ln_.strip() for ln_ in str(b.get("text") or "").split("\n") if ln_.strip()
+        ]
+
+    def _block_claims(bid: Optional[str], line_text: str) -> bool:
+        if bid is None:
+            return False
+        return any(
+            line_text_match_score(exp, line_text) >= LINE_POLY_MATCH_MIN_SIM
+            for exp in expected_by_block.get(bid, [])
+        )
+
+    proposals: List[Tuple[float, float, str, int, int]] = []
+    for b in text_blocks:
+        bid = b["id"]
+        bb = [float(v) for v in b["source_bbox_px"]]
+        expected = expected_by_block.get(bid) or []
+        if not expected:
+            continue
+        covered = [False] * len(expected)
+        for li in assigned[bid]:
+            for ei, exp in enumerate(expected):
+                if covered[ei]:
+                    continue
+                if line_text_match_score(exp, lines[li]["text"]) >= LINE_POLY_MATCH_MIN_SIM:
+                    covered[ei] = True
+        if all(covered):
+            continue
+        for ei, exp in enumerate(expected):
+            if covered[ei]:
+                continue
+            for ln in lines:
+                li = ln["idx"]
+                if li in owner and _block_claims(owner[li], ln["text"]):
+                    continue
+                if not _line_near_block(ln["bbox"], bb):
+                    continue
+                sc = line_text_match_score(exp, ln["text"])
+                if sc < LINE_POLY_MATCH_MIN_SIM:
+                    continue
+                lb = ln["bbox"]
+                gapx = max(0.0, bb[0] - lb[2], lb[0] - bb[2])
+                gapy = max(0.0, bb[1] - lb[3], lb[1] - bb[3])
+                dist = (gapx * gapx + gapy * gapy) ** 0.5
+                proposals.append((-sc, dist, bid, ei, li))
+    proposals.sort()
+    done_exp = set()
+    for neg_sc, dist, bid, ei, li in proposals:
+        if (bid, ei) in done_exp:
+            continue
+        cur = owner.get(li)
+        if cur is not None:
+            if cur == bid or _block_claims(cur, lines[li]["text"]):
+                continue
+            # Reassign a line that sits inside another block whose own text
+            # does not claim it (e.g. 1.8 emitted an empty-text block for the
+            # continuation lines of a multi-line block).
+            if li in assigned.get(cur, []):
+                assigned[cur].remove(li)
+            stats["lines_reassigned_pass2"] += 1
+        owner[li] = bid
+        assigned[bid].append(li)
+        done_exp.add((bid, ei))
+        stats["lines_assigned_pass2"] += 1
+
+    # Reading order within the block: same-row lines by x, rows by y
+    for bid, idxs in assigned.items():
+        if not idxs:
+            continue
+
+        def _key(li: int) -> Tuple[float, float]:
+            lb = lines[li]["bbox"]
+            cy = (lb[1] + lb[3]) / 2.0
+            cx = (lb[0] + lb[2]) / 2.0
+            return (round(cy / 12.0), cx)
+
+        ordered = sorted(idxs, key=_key)
+        info = blocks_out[bid]
+        info["line_indices"] = ordered
+        info["polygons"] = [lines[li]["norm_poly"] for li in ordered]
+        info["line_texts"] = [lines[li]["text"] for li in ordered]
+        xs = [c for li in ordered for c in (lines[li]["bbox"][0], lines[li]["bbox"][2])]
+        ys = [c for li in ordered for c in (lines[li]["bbox"][1], lines[li]["bbox"][3])]
+        info["union_bbox_px"] = [min(xs), min(ys), max(xs), max(ys)]
+        stats["blocks_with_lines"] += 1
+    return {"blocks": blocks_out, "stats": stats}
+
+
 def build_ir(
     pages: List[PageResult],
     *,
@@ -220,6 +554,8 @@ def build_ir(
     table_records: Optional[Dict[str, Dict[str, Any]]] = None,
     cells: bool = True,
     polygons: bool = True,
+    line_records: Optional[Dict[int, Dict[str, Any]]] = None,
+    line_polys: bool = False,
 ) -> Dict[str, Any]:
     """Build an ocr-ir/1 dict from per-page PaddleOCR results.
 
@@ -250,6 +586,19 @@ def build_ir(
         cells = False
     caps["polygon"] = bool(polygons)
     caps["cell_bbox"] = bool(cells)
+    line_records = line_records or {}
+    line_enabled = bool(line_polys or line_records)
+    line_stats_total = {
+        "enabled": bool(line_polys),
+        "pages_with_lines": 0,
+        "lines_total": 0,
+        "lines_valid": 0,
+        "lines_assigned_pass1": 0,
+        "lines_assigned_pass2": 0,
+        "lines_reassigned_pass2": 0,
+        "blocks_text_like": 0,
+        "blocks_with_lines": 0,
+    }
 
     ir_pages: List[Dict[str, Any]] = []
     blocks: List[Dict[str, Any]] = []
@@ -367,6 +716,7 @@ def build_ir(
                 "parent_table": None,
                 "confidence": scores[n] if n < len(scores) else None,
                 "image_path": image_path,
+                "geometry_flags": [],
             }
             page_blocks.append(block)
             blocks.append(block)
@@ -445,6 +795,39 @@ def build_ir(
                 }
                 tables.append(table_entry)
 
+        # Marker only (item 19): flag text-like blocks whose bbox is shorter
+        # than their multi-line content.  Never modifies bbox/polygon.
+        compute_geometry_flags(page_blocks)
+
+        # Optional line-level polygons (item 25 POC, --line-polys): attribute
+        # PP-StructureV3 dt_polys lines to text-like blocks (extension field
+        # ``blocks[].line_polygons``; bbox/polygon are never modified).
+        if line_enabled:
+            for b in page_blocks:
+                if is_text_like_for_geometry(b.get("type"), b.get("source_label")):
+                    b["line_polygons"] = []
+                else:
+                    b["line_polygons"] = None
+            rec = line_records.get(page_index)
+            if isinstance(rec, dict) and not rec.get("error"):
+                lres = attribute_line_polys(page_blocks, rec, page.width, page.height)
+                line_stats_total["pages_with_lines"] += 1
+                ls = lres["stats"]
+                for k in (
+                    "lines_total",
+                    "lines_valid",
+                    "lines_assigned_pass1",
+                    "lines_assigned_pass2",
+                    "lines_reassigned_pass2",
+                    "blocks_text_like",
+                    "blocks_with_lines",
+                ):
+                    line_stats_total[k] += int(ls.get(k, 0))
+                for b in page_blocks:
+                    info = lres["blocks"].get(b.get("id"))
+                    if info is not None and b.get("line_polygons") is not None:
+                        b["line_polygons"] = info["polygons"]
+
         if page.markdown_text is not None:
             md_pages.append(page.markdown_text)
         else:
@@ -477,6 +860,8 @@ def build_ir(
         },
         "warnings": warnings,
     }
+    if line_enabled:
+        doc["line_polys"] = line_stats_total
     if options:
         doc["options"] = options
 

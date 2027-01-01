@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List
 
-from .mapping import COMMON_TYPES
+from .mapping import ALLOWED_GEOMETRY_FLAGS, COMMON_TYPES
 
 SCHEMA_ID = "ocr-ir/1"
 
@@ -194,6 +194,11 @@ def validate_ir(ir: Any) -> List[str]:
                 errors.append(f"backend.{key}: expected non-empty string")
         if backend.get("models") is not None and not isinstance(backend.get("models"), dict):
             errors.append("backend.models: expected object")
+        # optional extension fields: resolved device and VL recognition backend
+        for key in ("device", "vl_backend"):
+            v = backend.get(key)
+            if v is not None and (not isinstance(v, str) or not v):
+                errors.append(f"backend.{key}: expected non-empty string or null")
 
     _check_capabilities(ir.get("capabilities"), errors)
     caps = ir.get("capabilities") if isinstance(ir.get("capabilities"), dict) else {}
@@ -297,6 +302,36 @@ def validate_ir(ir: Any) -> List[str]:
                 errors.append(f"{prefix}.confidence: expected null or number in [0,1]")
             if b.get("image_path") is not None and not isinstance(b.get("image_path"), str):
                 errors.append(f"{prefix}.image_path: expected string or null")
+            # optional extension: geometry_flags (missing / null tolerated for old IRs)
+            gf = b.get("geometry_flags")
+            if gf is not None:
+                if not isinstance(gf, list) or not all(isinstance(x, str) for x in gf):
+                    errors.append(f"{prefix}.geometry_flags: expected list[str] or null, got {gf!r}")
+                else:
+                    bad = [x for x in gf if x not in ALLOWED_GEOMETRY_FLAGS]
+                    if bad:
+                        errors.append(
+                            f"{prefix}.geometry_flags: unsupported value(s) {bad!r}; "
+                            f"allowed: {list(ALLOWED_GEOMETRY_FLAGS)}"
+                        )
+                    if len(set(gf)) != len(gf):
+                        errors.append(f"{prefix}.geometry_flags: duplicate values {gf!r}")
+            # optional extension: line_polygons (--line-polys POC; null / missing tolerated)
+            if "line_polygons" in b:
+                lp = b.get("line_polygons")
+                if lp is not None:
+                    if not isinstance(lp, list):
+                        errors.append(
+                            f"{prefix}.line_polygons: expected list of polygons or null, got {type(lp).__name__}"
+                        )
+                    else:
+                        for li, lpoly in enumerate(lp):
+                            _check_polygon(f"{prefix}.line_polygons[{li}]", lpoly, errors)
+                        if b.get("type") == "table" or b.get("type") in ("image", "chart", "seal"):
+                            if lp:
+                                errors.append(
+                                    f"{prefix}.line_polygons: non-empty for non-text block type {b.get('type')!r}"
+                                )
 
     # tables
     tables = ir.get("tables")
