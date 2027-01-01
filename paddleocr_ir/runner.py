@@ -623,6 +623,11 @@ def map_doc_preprocessor_result(
     angle = _doc_angle_from_raw(out)
     if not isinstance(dp, dict) or angle is None:
         return out, None
+    if angle not in (0, 90, 180, 270):
+        # e.g. angle == -1 when the preprocessor ran with orientation disabled
+        res["width"] = int(orig_w)
+        res["height"] = int(orig_h)
+        return out, None
     a = int(round(angle)) % 360
     fn = _init_point_map(a, orig_w, orig_h)
     if a in (90, 270):
@@ -647,6 +652,29 @@ def map_doc_preprocessor_result(
                 box["coordinate"] = _map_box(box.get("coordinate"), fn)
             if box.get("quad") is not None:
                 box["quad"] = _map_quad(box.get("quad"), fn)
+    # PP-StructureV3 table results (and 1.8-style table_res_list when present):
+    # cell boxes / OCR boxes are in the processed page frame too.
+    for tr in res.get("table_res_list") or []:
+        if not isinstance(tr, dict):
+            continue
+        if isinstance(tr.get("cell_box_list"), list):
+            tr["cell_box_list"] = [_map_box(b, fn) for b in tr["cell_box_list"]]
+        if isinstance(tr.get("cell_polygon_list"), list):
+            tr["cell_polygon_list"] = [_map_quad(p, fn) for p in tr["cell_polygon_list"]]
+        tp = tr.get("table_ocr_pred")
+        if isinstance(tp, dict):
+            if isinstance(tp.get("rec_boxes"), list):
+                tp["rec_boxes"] = [_map_box(b, fn) for b in tp["rec_boxes"]]
+            for key in ("rec_polys", "dt_polys"):
+                if isinstance(tp.get(key), list):
+                    tp[key] = [_map_quad(pl, fn) for pl in tp[key]]
+    ocr = res.get("overall_ocr_res")
+    if isinstance(ocr, dict):
+        if isinstance(ocr.get("rec_boxes"), list):
+            ocr["rec_boxes"] = [_map_box(b, fn) for b in ocr["rec_boxes"]]
+        for key in ("rec_polys", "dt_polys"):
+            if isinstance(ocr.get(key), list):
+                ocr[key] = [_map_quad(pl, fn) for pl in ocr[key]]
     res["width"] = int(orig_w)
     res["height"] = int(orig_h)
     dp2 = dict(dp)
@@ -1615,6 +1643,11 @@ def rebuild_from_raw(
         polygons=polygons_enabled,
         line_records=line_records,
         line_polys=line_enabled,
+        cells_source_label=(
+            "pp_structurev3_table"
+            if (meta.get("options") or {}).get("pipeline") == "structure"
+            else "table_recognition_v2"
+        ),
         options=(meta.get("options") or {}),
     )
     write_outputs(ir, output_dir)

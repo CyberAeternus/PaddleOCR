@@ -3,7 +3,11 @@
 Usage (workspace / MinerU workbench contract):
 
     python <this file> --input <source file> --output-dir <task output dir>
-        [--pages 1-3,5] [--pipeline-version v1.8]
+        [--pages 1-3,5] [--pipeline v1.8|structure] [--pipeline-version v1.8]
+
+    --pipeline structure: VLM-free fast/CPU profile — runs PaddleOCR 3.8's
+    PP-StructureV3 directly (layout + OCR + table structure/cells, no 0.9B VLM)
+    and writes the same ocr-ir/1 layout (backend.profile="structure").
 
     python <this file> --probe <source file> [--pages 1-3]
         [--json-out <path>] [--orientation auto|off] [--max-orient-pages N]
@@ -88,9 +92,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="1-based page selection, e.g. '1-3,5' (default: all pages)",
     )
     p.add_argument(
+        "--pipeline",
+        default="v1.8",
+        choices=["v1.8", "structure"],
+        help="adapter profile: v1.8 (default, PaddleOCR-VL-1.8 VLM) or structure "
+        "(PP-StructureV3, no VLM; ignores --vl-*/--chart/--seal/--line-polys/--no-polygons)",
+    )
+    p.add_argument(
         "--pipeline-version",
         default="v1.8",
-        help="PaddleOCR-VL pipeline version (default: v1.8)",
+        help="PaddleOCR-VL pipeline version (default: v1.8; v1.8 profile only)",
     )
     p.add_argument("--dpi", type=int, default=200, help="PDF render DPI (default 200)")
     p.add_argument(
@@ -298,33 +309,64 @@ def main(argv=None) -> int:
                 parser.error("--input is required unless --from-raw or --probe is given")
             if not args.output_dir:
                 parser.error("--output-dir is required unless --probe is used")
-            from paddleocr_ir.runner import run_pipeline
+            if getattr(args, "pipeline", "v1.8") == "structure":
+                from paddleocr_ir.structure_runner import run_structure_pipeline
 
-            ir = run_pipeline(
-                Path(args.input),
-                Path(args.output_dir),
-                pages=args.pages,
-                pipeline_version=args.pipeline_version,
-                dpi=args.dpi,
-                postprocess=not args.no_postprocess,
-                chart=not bool(args.no_chart),
-                seal=not bool(args.no_seal),
-                deform=True if args.deform else None,
-                device=args.device,
-                engine=args.engine,
-                vl_backend=args.vl_backend,
-                vl_server_url=args.vl_server_url,
-                vl_api_model_name=args.vl_api_model_name,
-                doc_orientation=args.doc_orientation,
-                crop_images=not args.no_crop,
-                cells=not args.no_cells,
-                polygons=not args.no_polygons,
-                ocr_engine=args.ocr_engine,
-                line_polys=bool(args.line_polys),
-                table_worker_url=args.table_worker_url,
-                stats_path=Path(args.stats_json) if args.stats_json else None,
-                log=lambda msg: print(msg, file=sys.stderr, flush=True),
-            )
+                if args.pipeline_version and args.pipeline_version != "v1.8":
+                    print(
+                        "[paddleocr_ir] note: --pipeline-version is ignored in --pipeline structure",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if args.vl_backend and args.vl_backend != "native":
+                    print(
+                        "[paddleocr_ir] note: --vl-backend is ignored in --pipeline structure",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                ir = run_structure_pipeline(
+                    Path(args.input),
+                    Path(args.output_dir),
+                    pages=args.pages,
+                    dpi=args.dpi,
+                    device=args.device,
+                    engine=args.engine,
+                    doc_orientation=args.doc_orientation,
+                    ocr_engine=args.ocr_engine,
+                    cells=not args.no_cells,
+                    crop_images=not args.no_crop,
+                    stats_path=Path(args.stats_json) if args.stats_json else None,
+                    log=lambda msg: print(msg, file=sys.stderr, flush=True),
+                )
+                source_desc = args.input
+            else:
+                from paddleocr_ir.runner import run_pipeline
+
+                ir = run_pipeline(
+                    Path(args.input),
+                    Path(args.output_dir),
+                    pages=args.pages,
+                    pipeline_version=args.pipeline_version,
+                    dpi=args.dpi,
+                    postprocess=not args.no_postprocess,
+                    chart=not bool(args.no_chart),
+                    seal=not bool(args.no_seal),
+                    deform=True if args.deform else None,
+                    device=args.device,
+                    engine=args.engine,
+                    vl_backend=args.vl_backend,
+                    vl_server_url=args.vl_server_url,
+                    vl_api_model_name=args.vl_api_model_name,
+                    doc_orientation=args.doc_orientation,
+                    crop_images=not args.no_crop,
+                    cells=not args.no_cells,
+                    polygons=not args.no_polygons,
+                    ocr_engine=args.ocr_engine,
+                    line_polys=bool(args.line_polys),
+                    table_worker_url=args.table_worker_url,
+                    stats_path=Path(args.stats_json) if args.stats_json else None,
+                    log=lambda msg: print(msg, file=sys.stderr, flush=True),
+                )
             source_desc = args.input
     except Exception as exc:  # noqa: BLE001
         print(f"[paddleocr_ir] ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)

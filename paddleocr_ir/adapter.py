@@ -619,6 +619,7 @@ def build_ir(
     polygons: bool = True,
     line_records: Optional[Dict[int, Dict[str, Any]]] = None,
     line_polys: bool = False,
+    cells_source_label: str = "table_recognition_v2",
 ) -> Dict[str, Any]:
     """Build an ocr-ir/1 dict from per-page PaddleOCR results.
 
@@ -827,7 +828,7 @@ def build_ir(
                             table_html = cell_res["html"]
                             n_row = cell_res["n_row"]
                             n_col = cell_res["n_col"]
-                            cells_source = "table_recognition_v2"
+                            cells_source = str(cells_source_label or "table_recognition_v2")
                             for c in cell_res["cells"]:
                                 if not polygons:
                                     c["polygon"] = None

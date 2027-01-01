@@ -34,6 +34,7 @@
 | capabilities | issue #8 后默认：`block_bbox/cell_bbox/reading_order/html_tables/polygon/block_polygon/page_image/image_crops=true`，`confidence="layout_only"`，`chart_to_table=true, seal=true, formula=true, rotation_auto=true, region_status=true, native_text_layer=false, region_score="none", streaming=false, kie=false, chart_seal_default_image=false`，`language`=58 个代码（见 3.6/3.16）；`--no-cells/--no-polygons/--no-chart/--no-seal/--doc-orientation off` 可关/降级并如实反映 |
 | 几何标记 | `blocks[].geometry_flags`（可选扩展，仅标记不改坐标）：`bbox_shorter_than_content` = 文本类块内容 ≥2 非空行且 bbox 高度 h<45px 或 h<页内中位数×1.3（200 DPI）；实测 invoice 3 个（p0-b11/p1-b11/p1-b17）、waybill 0 个（见 3.15） |
 | issue #8 能力补齐（item 28） | ① `language` 58 语种（PP-OCRv6 4+46 + 1.8 八种民族文字，出处见 3.16）；② `formula=true`（case_formula.jpg 实测 5 个 display_formula 输出 LaTeX）；③ chart/seal **默认开启**（发票印章出文本；chart 图表→markdown 表；`--no-chart/--no-seal` 关并置 `chart_seal_default_image=true`）；④ `--doc-orientation auto` 页级方向矫正（发票 p2 检出 270°，块/cell 坐标映射回原页，p2 表仍 4×9 rot270、cells 53 不变；p2 版面块 8→4、发票总块 48→44）；⑤ `blocks[].status`（ok/skipped_seal/skipped/skipped_no_vlm；1.8 无真块级失败，近似）、`pages[].status`；⑥ `table_cells[].confidence/confidence_source`（ppocrv6_rec/ppocrv4_rec；发票 36/53、运单 51/98 非空格有分）；⑦ KIE 需 LLM→`kie=false`；Jev 留给平台侧→`region_score="none"`；streaming 保持 false；⑧ vl_gguf warm 发票 **10.09 s / 8.18 GB**、运单 13.14 s / 8.18 GB（≤15 s/≤12 GB 不回退），单测 322（见 3.16） |
+| `structure` 子档 POC（item 29，PP-StructureV3 无 VLM） | `--pipeline structure`：直接用 PaddleOCR 3.8 `PPStructureV3`（PP-DocLayout_plus-L 版面 + PP-OCRv6 det/rec + SLANeXt/SLANet_plus 表格结构 + RT-DETR 单元格 + 页级方向），**不 import/不初始化 0.9B VLM**，输出同契约 `ocr-ir/1`（`backend.profile="structure"`，`vl_backend="none"`）。实测：发票1 GPU 12.6 s / CPU **24.9 s**（v1.8 native 34.8 s；v1.8 vl_gguf warm 10.1 s）、提运单1 GPU 12.7 s / CPU **18.8 s**（v1.8 62.0 s）；cells 44（p0 17 + p2 27，p2 仍 4×9/rot270）、运单 99（CPU 92）；`polygon/block_polygon/formula/chart_to_table/seal=false`（PP-StructureV3 仅返回轴对齐框；formula 因 tokenizers 缺 `from_buffer` 无法初始化），`cell_bbox/reading_order/html_tables/rotation_auto/region_status=true`，`multi_page_postprocess=[]`，`language`=PP-OCRv6 50 语；KunOCR/本仓 validate 0 error（见 3.17） |
 | 单栈性能 POC（item 25） | ① **1.8 BF16 GGUF + llama.cpp（b11901 CUDA 12.4）`--vl-backend llama-cpp-server` 已实测**：发票 3 页 VLM 阶段 19.8→**4.2 s**（4.7×），整卡峰值 **6.0–6.3 GB**（含 server ~2.6GB + 桌面 ~2.4GB），整条 CLI（含表 worker 10.3 s）warm **19.9 s** / server 冷启动首跑 33.7 s；`--no-cells --no-polygons` 快档 **9.87 s**。② `--ocr-engine ppocrv6`：单元格文本 v6 整体更优（发票 MinerU 一致率 0.957→0.988、exact 39→49/53；运单 0.709→0.796），耗时/显存无实质增量。③ `--line-polys`（PP-StructureV3 行框 + 文本匹配归属）：发票 3 个 flagged 块 **7/7 行全部找回**（2/2、4/4、2/2）→ 能根治"bbox 只框首行"，扩展字段需 MinerU 登记（见 §7） |
 | MinerU 严格校验 | `invoice1_cells_rot`、`waybill1_cells_rot`（item 28 新样例）、`item28/{formula,chart,chart_off}`、`line_polys/invoice1`、`line_polys/waybill1` 在 KunOCR/MinerU `validate_ir()` 与本仓 schema 下均为 **0 error**；`samples/ir_v4_backup/*` 旧样例保持兼容 |
 | 初始化优化 / v6 默认（item 26） | ① **`--ocr-engine` 默认改 `ppocrv6`**（`--ocr-engine ppocrv4` 仍可回退；`cells_cli` 同步加 `--ocr-engine`）；`samples/ir/*_cells_rot` 已用 v6 重跑（旧 v4 备份 `samples/ir_v4_backup/`）。② 表 worker 改用 **slim 组件化管线**（同一 PaddleX v2 推理逻辑但跳过未使用的 SLANeXt_wired/wireless）：init 7.9→**6.3 s**（含 paddlex import 1.8 s；模型加载 cls 1.2 + RT-DETR wired/wireless 1.29/1.27 + OCR ~0.8），4 表 `table_res` 与原 v6 **逐字节一致**。③ 新增**常驻表 worker** `table_worker.py --serve --port 18621` + `--table-worker-url <url|auto>`：第二次运行表阶段 init≈0、wall 10.3→**0.56 s**，常驻占 ~1.5–1.9 GB；与 llama 18610 同卡空闲整卡 ~6.6–7.1 GB。④ **目标达成**：llama warm + 常驻表 worker，发票 3 页总 **10.1 s**（首跑 11.3 s；POC 19.9 s）、运单 **13.5 s**（POC 22.3 s），整卡峰值 **7.8–8.0 GB**（≤15 s / ≤12 GB）；仅 slim 子进程（无常驻）18.5 s 未达（见 §7.4） |
@@ -168,6 +169,7 @@ paddleocr_ir/
   runner.py       # 运行时驱动：1.8 预测 + 多页后处理 + 调用表格识别子进程 + 写 IR
   table_worker.py # 表格识别 worker（单元格检测 + 文本 OCR；含旋转矫正 block_quad 去斜 + PP-LCNet_x1_0_doc_ori 方向判定 + 多方向回退）；默认用 slim 组件化管线（同 PaddleX TableRecognitionV2 推理代码，跳过未用的 SLANeXt_wired/wireless；失败回退公共 TableRecognitionPipelineV2）；manifest.ocr_engine=ppocrv6（默认）|ppocrv4 选择单元格文本 OCR 模型（PP-OCRv6_medium_det/rec 或 PP-OCRv4_server_det/rec_doc）；支持两种模式：`table_worker.py <manifest.json>` 一次性子进程（默认由 runner 自动用），`table_worker.py --serve --port 18621` 常驻 HTTP（GET /health、POST /run）
   line_worker.py  # 子进程（--line-polys，item 25 POC）：PP-StructureV3 最小配置（仅文本检测/识别，关表格/公式/图表/印章/区域/方向）输出每页 dt_polys 行框 + 文本
+  structure_runner.py # `--pipeline structure`（item 29 POC）：PP-StructureV3 直接产 ocr-ir/1（无 VLM；layout+OCR+表格结构/单元格+页级方向；能力与映射见 3.17）
   adapter.py      # 纯 Python：per-page 结果 + 表格识别记录 + 页图 -> ocr-ir/1
   cells.py        # 纯 Python：block_quad/cell box -> polygon；cells 逻辑网格 + HTML 生成 + OCR 文本归属；旋转角估计/逆旋转映射/质量评分/方向选优
   mapping.py      # label -> 公共 type 映射、capabilities
@@ -182,7 +184,7 @@ paddleocr_ir/
   jev_score.py    # Jev 试点：打分脚本（/v1/rm/score 默认、OpenAI 兼容可选；只认 verdict=scored）
   jev_rank.py     # Jev 试点：与 MinerU 参考按页+IoU 配对做相对排序粗检（有分数后用）
   jev_render.py   # Jev 试点：systemone 路线候选文本渲染（tracecell.render 优先，PIL 回退；公式/表格降级）
-  tests/          # 296 项 unittest（离线，不需要 PaddleOCR）
+  tests/          # 335 项 unittest（离线，不需要 PaddleOCR）
 ```
 
 **入口脚本绝对路径**（未变）：
@@ -205,7 +207,8 @@ C:\paddleocr-vl\venv\Scripts\python.exe C:\pro\src\paddleOCR\.orca\workspaces\pa
 # 正常解析模式
 python cli.py --input <pdf|img> --output-dir <dir>
               [--pages 1-3,5]              # 1 起页码，逗号分隔/区间；不传=全部
-              [--pipeline-version v1.8]    # 默认 v1.8
+              [--pipeline v1.8|structure]  # 默认 v1.8（PaddleOCR-VL VLM）；structure=PP-StructureV3 无 VLM 档（见 3.17）
+              [--pipeline-version v1.8]    # 默认 v1.8（仅 v1.8 档）
               [--no-postprocess]           # 跳过 restructure_pages
               [--no-cells]                 # 跳过表格识别：table_cells=[]，tables[].html=1.8 HTML，cell_bbox=false
               [--no-polygons]              # 不输出 polygon：blocks/table_cells 的 polygon 全为 null，polygon=false
@@ -237,6 +240,7 @@ python cli.py --probe <pdf|img> [--pages 1-3] [--json-out <path>]
   - `--input <f> --output-dir <d> --no-cells --no-polygons`（v1.8 仅块级/快速档）：`capabilities.cell_bbox=false, polygon=false`；`table_cells=[]`；`tables[].html` 回退 1.8 HTML；`blocks[].polygon=null`；不启动表格 worker；`schema_valid=true`。可再叠加 `--device cpu|gpu|gpu:0`、`--engine …`、`--vl-backend …`。
   - `--device cpu` 与 `--device gpu` / `--device gpu:0`：均接受；`gpu` 规范化为 `gpu:0` 并记入 `backend.device`（真实冒烟见 2.5）。
   - `--engine paddle|paddle_static|paddle_dynamic|transformers|onnxruntime` 与 `--vl-backend native|vllm-server|sglang-server|fastdeploy-server|mlx-vlm-server|llama-cpp-server`；非 native 无 `--vl-server-url` → exit 1；非法值 → exit 1。
+  - `--pipeline structure`：走 PP-StructureV3；`--device/--engine/--ocr-engine/--doc-orientation/--pages/--dpi/--no-cells/--no-crop/--stats-json/--from-raw` 生效；`--vl-backend/--vl-server-url/--pipeline-version/--chart/--seal/--line-polys/--no-polygons/--table-worker-url` 被忽略（日志提示）；`--from-raw` 可从 structure 的 `raw/meta.json` 精确重建。
   - `--ocr-engine ppocrv6`（默认）/`ppocrv4`；`--table-worker-url http://127.0.0.1:18621|auto`（不可达/未开自动回退子进程，日志有 warning；`stats.table_recognition.worker_mode=persistent_http|subprocess`、`worker_url`）；`--table-worker-url` 也记录在 `doc.options.table_worker_url`。
   - `--probe` 模式：只认 `--probe/--pages/--json-out/--orientation/--max-orient-pages/--dpi`；若同时传入 `--device`/`--no-cells`/`--no-polygons`/`--engine`/`--vl-backend` 等解析模式参数会被**接受并忽略**（不报错；probe 固定用 CPU 方向分类、不加载 1.8）；probe 不需要 `--output-dir`/`--input`。
 
@@ -729,6 +733,39 @@ paddleocr_ir/cli.py --probe <pdf|img> [--pages 1-3,5] [--json-out <path>]
 
 **字段口径（需 MinerU 登记/确认）**：`capabilities` 新键（`block_polygon, region_status, region_score, streaming, kie, rotation_auto, native_text_layer, language, chart_to_table, seal, formula`）、`chart_seal_default_image` 语义、`blocks[].status`、`pages[].status`、`table_cells[].confidence`、`table_cells[].confidence_source`、`doc.status_counts`（可选）。KunOCR 现有 `workbench/core/ocr_ir.py::validate_ir` 对上述样例均返回 **0 error**。
 
+### 3.17 `structure` 子档 POC（PP-StructureV3 无 VLM，item 29，2027-01-01）
+
+开关：`--pipeline structure`（默认仍 `v1.8`，现有 1.8 路径不变）。不 import/不初始化 `PaddleOCRVL`；直接调用 PaddleOCR 3.8 `PPStructureV3` 产出同契约 `ocr-ir/1`（`ocr_ir.json`/`markdown.md`/`pages/`/`raw/`/`block_images/`；不写 `postprocess_markdown.md`，`doc.postprocess_markdown=null`）。
+
+**最小配置**（`structure_runner._create_structure_pipeline`）：
+`PPStructureV3(use_doc_orientation_classify=<--doc-orientation auto>, use_doc_unwarping=False, use_textline_orientation=False, use_seal_recognition=False, use_chart_recognition=False, use_formula_recognition=False, use_table_recognition=True, use_region_detection=False, text_detection_model_name=<PP-OCRv6_medium_det|PP-OCRv4_server_det>, text_recognition_model_name=<PP-OCRv6_medium_rec|PP-OCRv4_server_rec_doc>, device=<--device>, engine=<--engine>)`。
+- 加载模型：`PP-DocLayout_plus-L`（版面）、`PP-OCRv6_medium_det/rec`（页面 OCR + 表格 OCR；`--ocr-engine ppocrv4` 换 `PP-OCRv4_server_det/rec_doc`）、`PP-LCNet_x1_0_table_cls`、`SLANeXt_wired` + `SLANet_plus`（表格结构，产 `pred_html`）、`RT-DETR-L_wired/wireless_table_cell_det`（单元格）、`PP-LCNet_x1_0_doc_ori`（页级方向）。
+- **formula 关闭**：本机 `PP-FormulaNet_plus-L` 的 UniMERNet 解码器需要 `tokenizers.Tokenizer.from_buffer`，已装 tokenizers 无该方法，`use_formula_recognition=True` 初始化直接 `AttributeError` → 关掉并如实 `formula=false`（未装/升级包）。chart/seal 关闭（POC 不需要 extra 模型）；region detection 关闭（不下载 PP-DocBlockLayout）。
+- 页面坐标：与 v1.8 同样的页级方向矫正——`--doc-orientation auto`（默认）时 PP-StructureV3 DocPreprocessor 旋转页面，`runner.map_doc_preprocessor_result`（已扩展）把 `parsing_res_list`、`layout_det_res`、`overall_ocr_res`、`table_res_list`（cell_box_list/rec_boxes/rec_polys）全部逆映射回原页帧并恢复 `width/height`、记录 `doc_preprocessor_res.{angle,processed_width,processed_height,mapped_to_original}`；`rotation_auto=true`（off 时 false）。
+- 表格：`tables[].html` = 由 PP-StructureV3 的 `table_res_list`（cell_box_list + table_ocr_pred，已映射回页坐标）经 `cells.py` 重建的**同源逻辑网格 HTML**；PP-StructureV3 自带（SLANeXt/SLANet_plus 结构模型）HTML 保留在 `tables[].html_vl18`（回退/对照，不参与 cells 一致性）。页级旋转时网格在转正（processed）帧构建后逆映射回原页（`rotation_deg`/`rotation_source="doc_orientation"`，p2 仍 4×9/270°）。`cells_source="pp_structurev3_table"`；`table_cells[].confidence/confidence_source` 同 v1.8 口径（`ppocrv6_rec`/`ppocrv4_rec`）。`--no-cells` 时跳过 cells，`tables[].html=html_vl18`（PP-StructureV3 原生 HTML）、`cell_bbox=false`。
+- 块：`parsing_res_list` 直接映射（label→公共 type、text=block_content、order=block_order 缺省按数组序）；`layout_det_res` 打分 → `blocks[].confidence`（`confidence="layout_only"`）；**无 quad** → `polygon=false, block_polygon=false`，块/单元格 polygon 均为 null（不编造）。`blocks[].status`/`pages[].status` 同 v1.8 近似（image/chart/seal 不送识别：image→`skipped_no_vlm`、seal→`skipped_seal`、chart→`skipped`）。
+- `backend={"id":"paddleocr_vl","profile":"structure","engine":...,"device":...,"vl_backend":"none","version":"paddleocr 3.8.0","models":{layout,text_detection,text_recognition,table_classification,table_structure,table_cells_detection}}`；`multi_page_postprocess=[]`（无跨页后处理）；`chart_seal_default_image=true`；`chart_to_table/seal/formula=false`；`region_status=true`、`region_score="none"`、`streaming=false`、`kie=false`、`native_text_layer=false`、`rotation_auto=<auto>`；`language`=PP-OCRv6 50 码（`ppocrv4` 时 `["zh","en"]`）。
+- `--from-raw` 支持：`raw/meta.json` + `raw/p*_res.json` + `raw/table_*.json` 可精确重建（实测 rebuild 与原始 `ocr_ir.json` blocks/tables/cells/capabilities/backend 全等）。
+
+**实测（2027-01-01，默认 `--ocr-engine ppocrv6`、`--doc-orientation auto`；GPU 时机器上另有空闲 llama 18610 + 常驻表 worker 18621 + 桌面，整卡基线约 8.0–8.2 GB）**：
+
+| 文档/设备 | 总耗时 | init（含 import+模型加载） | render | predict（逐页） | 整卡峰值 | blocks | tables / cells | 方向角 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 发票1 GPU `gpu:0` | **12.59 s** | 8.91 s | 0.18 s | 3.28 s（2.61/0.36/0.32） | 13.61 GB（含 ~8.1 GB 空闲服务/桌面；结构档增量 ~5.5 GB） | 27 | 2 / **44**（p0 6×8=17、p2 **4×9=27**，rot 270） | [0,0,270] |
+| 发票1 CPU `cpu` | **24.95 s** | 7.20 s | 0.23 s | 17.09 s（8.40/3.48/5.22） | —（CPU 不占显存；采样 8.4 GB 为既有 GPU 服务） | 27 | 2 / 44 | [0,0,270] |
+| 提运单1 GPU | **12.72 s** | 9.11 s | 0.14 s | 3.34 s | 12.13 GB（含 ~8.1 GB 空闲服务/桌面） | 2 | 1 / **99**（37×19） | [0] |
+| 提运单1 CPU | **18.84 s** | 7.12 s | 0.09 s | 11.34 s | — | 2 | 1 / **92**（34×19；CPU/GPU 单元格检测结果不同） | [0] |
+| 对照 v1.8 native（item 28 默认） | 34.81 / 61.99 s | 5.4 / 5.0 | — | 20.3 / 47.8 | 18.0 / 18.9 GB（含空闲服务） | 44 / 4 | 2/53、2/98 | [0,0,270]/[0] |
+| 对照 v1.8 vl_gguf warm（item 28） | 10.09 / 13.14 s | 4.7 / 4.7 | — | 4.2 / 6.6 | 8.18 / 8.18 GB（含 llama+worker+桌面） | 44 / 4 | 2/53、2/98 | [0,0,270]/[0] |
+
+- 校验：4 份 structure IR（发票/运单 × GPU/CPU）在本仓 `schema.validate_ir` 与 KunOCR `workbench/core/ocr_ir.py::validate_ir` 均 **0 error**。
+- 与 v1.8 粗对比（无金标，只比结构/文本相似度，**不宣称谁更准**；`samples/structure_poc/compare_v18.json`）：
+  - 发票：blocks 27 vs 44（结构档版面更粗：无 `doc_title`（用 `paragraph_title`），p1 10 vs 23 块）；同页 IoU≥0.3 的文本类块 20 对，文本平均相似 **0.8297**；tables 2/2（p0 6×8 vs 6×7，p2 4×9 同）；cells 44 vs 53（非空 37 vs 36），空间 IoU≥0.3 匹配 42 对，cell 文本平均相似 **0.8347**（median 1.0，非空完全相等 25）；markdown 长度 3805 vs 11557（结构档 markdown 更短、表格以 HTML 输出）。
+  - 运单：blocks 2（1 table + 1 text）vs 4（表头/两表/脚注）；同页匹配 1 对文本 相似 0.8758；tables 1（37×19，99 格）vs 2（1×1 + 36×19，98 格）；空间匹配 98 对 cell，文本平均相似 **0.9437**（median 1.0，非空完全相等 23）；markdown 3687 vs 687（结构档把整页表单拆成一张大表 + 文本更完整）。
+  - 大字文本样本：发票标题/公司名/日期等在结构档 p0-b1..b7 均正确识别（如 `ARLANXEO Emulsion Rubber France S.A.S`、`Proforma InvoiceNo.4200027963Date 12/03/2026`），但分行/合并粒度与 v1.8 不同（如 p1 结构档把印章与文本分开、没有 doc_title）；运单结构档整页作为 1 张表 + 1 段文本。
+- `--ocr-engine ppocrv4` 也实测可用（发票 p0：`PP-OCRv4_server_det/rec_doc`、`confidence_source="ppocrv4_rec"`、`language=["zh","en"]`；模型更大，整卡峰值 16.7 GB）。
+- 结论：**适合作为无 VLM / CPU 可用 / 冷启动快档**——无需 llama-server/0.9B VLM 与表格 worker，CPU 24.9 s（发票）/18.8 s（运单）、GPU 冷启动 12.6/12.7 s（发票相比 v1.8 native 提速 2.8×、运单 4.9×；GPU 冷启动与 v1.8 vl_gguf warm 10.1/13.1 s 接近，但无需常驻 VLM 服务、显存增量更小）；代价是块粒度更粗、无 polygon、无公式/图表/印章识别、无跨页后处理、cells 网格与 v1.8 不同（p0 6×8 vs 6×7、运单 37×19 vs 36×19），文本与 v1.8 粗相似 ~0.83–0.94。建议作为 KunOCR `reserved_profiles["structure"]` 的独立档位暴露（`profile="structure"`），默认仍 v1.8；若要提升，可后续做常驻 structure worker（init 7–9 s 是当前 GPU 冷启动主要开销）。
+
 ---
 
 ## 4. 样例（全部来自真实运行）
@@ -752,6 +789,7 @@ paddleocr_ir/cli.py --probe <pdf|img> [--pages 1-3,5] [--json-out <path>]
 - 说明（item 26 重跑，2027-01-01）：`invoice1_cells_rot` / `waybill1_cells_rot` 已用当前默认（`--ocr-engine ppocrv6`、native 1.8、slim 表 worker 子进程）重跑覆盖：`ocr_ir.json` sha1 发票 `67a879141d23…`、运单 `701c3c77c8f2…`；旧 v4 版备份在 `samples/ir_v4_backup/{invoice1_cells_rot,waybill1_cells_rot}`（sha1 `f45e79e9dd54…` / `e61ae49fcaeb…`）。与 v4 备份差异：table_cells 文本 12 格（发票）/45 格（运单）变化、`tables[].html` 2/2 表变（文本变化）、其余（blocks/tables bbox/html_vl18/table_cells bbox/capabilities/markdown）完全一致；与 POC v6 产物（`samples/ocr_engine_v6/`）逐字段完全一致（cells 53/53、98/98、grid/vl18 HTML 全同）。共享副本 `.orca/ir-samples/*_cells_rot` 已同步（sha1 相同），两份 IR 在我们的 schema 与 MinerU `validate_ir` 均 0 error。`samples/cells_module/*` 也已用默认 v6 重跑（17/17、36/36、98/98 与主样例一致）。
 - 说明（item 19 重跑）：`invoice1_cells_rot`/`waybill1_cells_rot` 已用当前代码重跑并覆盖（含 `blocks[].geometry_flags`；同时 `backend` 现为 `engine=paddle, device=gpu:0, vl_backend=native`、`doc.options` 增 engine/device/vl_backend——这些是 item 11 的字段更新；blocks 的 bbox/polygon/text、tables、table_cells、pages、markdown、postprocess 与重跑前完全一致）；其余样例目录未动。
 - 每个新样例目录含：`ocr_ir.json`、`markdown.md`、`postprocess_markdown.md`、`pages/page_*.png`、`raw/`（含 `table_*.json`（含 rotation 元数据）、`table_crops/`、`table_run_stats.json`、`meta.json`）、`block_images/`（运单为空目录）、`run_stats.json`。
+- `structure` 子档样例（item 29，`--pipeline structure`，GPU `gpu:0`）：`samples/structure_poc/invoice1/`（27 blocks、2 表/44 cells、p2 4×9 rot270、`backend.profile=structure`）、`samples/structure_poc/waybill1/`（2 blocks、1 表/99 cells）；CPU 对照 `samples/structure_poc/invoice1_cpu/`（44 cells）、`waybill1_cpu/`（92 cells）；汇总 `samples/structure_poc/compare_v18.json`、`*_gpu_stats.json`/`*_cpu_stats.json`；源 PDF 同前，未复制到 `.orca`。
 - 独立 cells 模块样例：`samples/cells_module/{invoice1/page_0,invoice1/page_2,waybill1/page_0}/`（`manifest.json`、`cells_result.json`、`raw/<table_id>/...`）；共享副本 `C:\pro\src\paddleOCR\.orca\cells-module-samples\`（见 3.13；item 26 已用默认 v6 重跑，与当前 `*_cells_rot` 的 `table_cells` 逐格一致）。
 - Jev 试点输入：`samples/jev/inputs/{invoice1,waybill1}/`（`<block_id>.png` + `payloads.json`）与运行说明 `samples/jev/README.md`（见 3.14；Jev 服务未就绪，无分数文件）。
 - 旧基线 raw（`samples/ir/invoice1/raw`，meta 中 `cell_bbox/polygon=false`）用新代码 `--from-raw` 重建仍合法：capabilities 保持 false，不产出 cells/polygons。
@@ -767,7 +805,7 @@ cd C:\pro\src\paddleOCR\.orca\workspaces\paddleOCR\walleye
 C:\paddleocr-vl\venv\Scripts\python.exe -m unittest discover -s paddleocr_ir/tests -t . -v
 ```
 
-结果：**Ran 322 tests — OK**（纯 Python，不 import paddleocr/paddlex；只需 Pillow + pypdfium2；probe/jev/line_polys/worker-url 测试不依赖 paddle 与服务，方向分类/HTTP 用 mock）。
+结果：**Ran 335 tests — OK**（纯 Python，不 import paddleocr/paddlex；只需 Pillow + pypdfium2；probe/jev/line_polys/worker-url 测试不依赖 paddle 与服务，方向分类/HTTP 用 mock）。
 
 覆盖（新增/更新）：
 - `test_mapping.py`：label→type 全表、capability 矩阵（`cell_bbox=true, polygon=true`）；
@@ -784,6 +822,7 @@ C:\paddleocr-vl\venv\Scripts\python.exe -m unittest discover -s paddleocr_ir/tes
 - `test_cells_cli.py`（新增）：致命错误 exit 1（缺 manifest/JSON 非法/schema 错/页图缺失/非法 timeout）、空表不启 worker、单表成功、部分失败与超时隔离（exit 0 且其它表照常）、全单表错误仍 exit 0、全部 worker 初始化失败 exit 1 且仍写结果、bbox 越界为表级错误且不启 worker、polygon 传 worker/`--device gpu` 规范化/`--crop-pad 0`、`--json-out` 副本与 `--page-image` 覆盖；并用真实样例页图 + 真实 raw worker 记录（mock worker 写回）验证 `invoice1 p0-t0`(17 格)/`p2-t0`(36 格, 270°)/`waybill1 p0-t0+p0-t1`(98 格) 与 `ocr_ir.json` 的 `table_cells` **逐格完全一致**；
 - `test_jev.py`（新增）：`jev_prepare`（类别/候选映射、完整候选不截断、table 用同源 HTML、空文本/非文本/缺表跳过、PNG 裁剪与 base64 一致、CLI）、`jev_score`（payload 校验、64 条分批、rm_score/openai 请求体、响应解析、只认 scored 且丢弃 0.0/-1.0/越界、缺结果→missing_result、摘要 by_category、URL 解析/healthz 推导、mock HTTP 的 rm_score/openai_chat/分批/连接错误、`--check-only`/`--check-service`/写文件/不可达提示）、`jev_rank`（归一化与相似度、平均秩与 Spearman、IoU 配对、Paddle 候选映射、MinerU IR/document_blocks 参考、`run_rank_check` 与 CLI）；systemone/渲染：`jev_render`（PIL 渲染 PNG/裁剪/空文本、`resolve_renderer` 优先 tracecell/强制 tracecell 缺失报错/pil 强制、降级类别）、`jev_score` systemone（api 别名、URL/基址规范化、请求体 `files` 顺序=原图在前渲染图在后、`answers.consistency.probabilities['1']` 解析、0.0 丢弃/解析错/服务错入 failed、resume 跳过已 scored、并发 jobs 与 on_progress 逐条落盘、连接错误中断并保留已完成项、`--check-only` 计划含 render_backend/degraded_items/image_order、CLI 写文件与 llama-server 提示、`--check-service` 识别非 jev 模型并 ok=false）。
 - `test_line_polys.py`（item 25/26，共 30 项）：`normalize_ocr_engine` 合法/非法值、`OCR_ENGINE_MODELS`（ppocrv4/ppocrv6 对应模型名）、`table_worker.build_pipeline_kwargs`（v4 不覆盖默认、v6 传 `PP-OCRv6_medium_det`/`PP-OCRv6_medium_rec`）、`run_table_recognition` 写 manifest 的 `ocr_engine/ocr_models`、CLI `--ocr-engine` 非法值 exit 1（不加载 paddle）/透传 `ocr_engine`+`line_polys`；`line_worker.build_ppstructure_kwargs`（重阶段全关）、`_extract_ocr_lines`（畸形过滤）、`run_line_recognition` manifest；`line_text_match_score`；`attribute_line_polys`（bbox 内 pass1、同行右侧 bbox 外 pass2、空文本邻块 reassign、有文本主张不被抢、无关文本不归属、非文本块排除、图/页尺度缩放、阅读序）；`build_ir` 输出 `line_polygons`/`doc.line_polys`、缺省不输出、无记录空列表、schema 拒绝非法/非文本块非空；`--from-raw` 重建还原 line_polygons；item 26：默认 engine=ppocrv6（`normalize_ocr_engine(None)`、`run_pipeline` 默认参数、CLI 默认、`table_worker.DEFAULT_OCR_ENGINE`）、`--ocr-engine ppocrv4` 可回退、`resolve_table_worker_url`（off 值/auto/显式 URL/不可达回退+warning）、`_run_table_recognition_remote` 响应解析（records/stats/worker_mode/worker_url/请求体 ocr_engine）、常驻 worker 失败回退子进程、`--table-worker-url` 透传与解析；
+- `test_structure.py`（item 29，新增 13 项）：`build_structure_capabilities`（auto/off、cells、v6 50 语/v4 2 语、polygon/formula/seal/chart false、multi_page_postprocess=[]）、`build_structure_backend`（profile=structure, vl_backend=none, device 规范化, 模型清单）、`build_structure_table_records`（HTML 精确匹配/包含度匹配/未匹配跳过/processed+rotation 透传）、`run_structure_pipeline` 端到端（fake pipeline：IR 校验、文件产物、status、cells 置信度/来源、`--no-cells` 回退原生 HTML、angle=270 页旋转的块/表格/cell 逆映射与 2×1 upright 网格、`--from-raw` 重建一致）、CLI `--pipeline structure` 透传/默认 v1.8 不触发 structure；
 - `test_issue8.py`（item 28，新增 26 项）：`SUPPORTED_LANGUAGES`（4+46+8=58、去重、含 zh/en/bo/ug）、default_capabilities 保守默认、formula label 映射；`block_status_for`/`page_status_from_block_statuses`（seal on/off、chart on/off、image/header_image/footer_image、ok/partial_failed/failed）、build_ir 状态计数与 `pages[].status`；单元格 `confidence`（均值、缺失/非法→null、rotated 保留、`confidence_source` 来自 record/options、`blocks[].confidence` 仍为版面分）；`map_doc_preprocessor_result`（90/180/270 逆映射公式、真实 p2 向量 `[190,521,2077,733]→[521,278,733,2165]`、processed dims、无 preprocessor 原样、输入不被修改）；CLI `--no-chart/--no-seal/--doc-orientation` 解析与透传、非法值、`_make_pipeline` 参数；schema：新 capabilities 类型/region_score/language、status 枚举、cell confidence 范围与 source 类型；
 - `test_geometry_flags.py`（新增）：启发式纯函数（多行+矮框标记、单行/高框/空行、非文本块不打、text-like `source_label`、绝对阈值 45px 边界、中位数 ×1.3 边界（h=130 不标、129 标）、奇偶中位数与缺 bbox、每页中位数独立、所有块均有 `geometry_flags` 列表）、adapter 集成（仅文本类多行矮框标记，bbox/polygon 不变）、schema（合法枚举/空/`null`/缺失通过；未知值、非数组、非字符串元素、重复值报错）、`--from-raw` 重建生成一致标记且二次重建字节相同。
 
@@ -836,6 +875,16 @@ C:\paddleocr-vl\venv\Scripts\python.exe -m unittest discover -s paddleocr_ir/tes
 6. **doc unwarping 未启用**：只启用方向分类（`use_doc_unwarping=False`，UVDoc 未装/未测）；倾斜/透视矫正仅依赖 1.8 PP-DocLayoutV4/表格去斜，不宣称透视矫正。
 7. **chart 输出形态**：chart 块 `text` 为 markdown 管道表（如 `年份 | 数值 ...`），`markdown` 中由 1.8 渲染为 `<table>`；未写入 blocks[].html（仅 table 块有 html）。样例基于 docs 示例图 `chart_parsing_02.png`（625×570 纯图表图，不含正文页）；未在复杂多图页验证。
 8. **language 口径**：58 码中 46 拉丁+4 核心来自 PP-OCRv6（表格单元格 OCR），8 民族文字来自 1.8 CMLOCRBench 文档；1.8 MDPBench 17 语未列名未逐一计入代码；`bca` 为白语采用的 ISO 639-3 代码（Central Bai），如需平台标准码表可映射。是否将表格 OCR 支持的 50 语与 VLM 语种分列标注由 MinerU 侧决定（当前合并为一个列表）。
+
+### 6.4 item 29（structure 子档 POC）遗留与风险
+
+1. **formula 不可用**：PP-StructureV3 的 `PP-FormulaNet_plus-L` 解码器（UniMERNetDecode）调用 `tokenizers.Tokenizer.from_buffer`，本机 tokenizers 版本无该方法 → 已关闭公式识别并如实 `formula=false`；若后续升级 tokenizers 可重开并回归（未装包）。
+2. **能力缺口**：`polygon/block_polygon=false`（PP-StructureV3 只给轴对齐 bbox，无 quad）；`chart_to_table=false`、`seal=false`（未启用）；`multi_page_postprocess=[]`（无跨页合并/标题层级）；`confidence` 仍为版面分（`layout_only`），单元格 rec 置信度独立；`native_text_layer=false`。
+3. **块粒度与 v1.8 不同**：发票 27 vs 44 块（无 doc_title；p1 10 vs 23），运单 2 vs 4 块（整页 1 表 + 1 文本，无 caption/脚注拆分）；依赖 v1.8 块数的下游需按 profile 区分；文本粗相似 0.83–0.94，未做金标评测，不宣称更准。
+4. **表格**：cells 由 PP-StructureV3 的 cell_box_list/OCR 经同源网格重建（`cells_source="pp_structurev3_table"`），网格维度与 v1.8 不同（p0 6×8 vs 6×7；运单 37×19 GPU / 34×19 CPU vs 36×19），CPU/GPU 的单元格检测结果不同（92 vs 99）；`tables[].html_vl18` 在 structure 档里实际存 PP-StructureV3 结构模型（SLANeXt/SLANet_plus）原生 HTML（命名沿用契约，README/报告已说明），`tables[].html` 为同源网格 HTML。
+5. **init 开销**：PP-StructureV3 一次性初始化模型 7.1–9.1 s（CPU 7.1–7.2、GPU 8.9–9.1），GPU predict 仅 3.3 s；未做常驻 structure worker（如需要可仿 table_worker --serve）。wrapper 有已知配置怪癖：即便关闭 doc orientation 仍会加载 PP-LCNet_x1_0_doc_ori / textline_ori 模型（不影响结果，只增加 init/显存）。
+6. **flag 交互**：`--pipeline structure` 忽略 `--vl-backend/--vl-server-url/--pipeline-version/--chart/--seal/--line-polys/--no-polygons/--table-worker-url`（日志 note）；`--device`（cpu/gpu:0）、`--engine`（透传 PaddleX）、`--ocr-engine`（v6 默认/v4）、`--doc-orientation`（auto/off）、`--pages/--dpi/--no-cells/--no-crop/--stats-json/--from-raw` 生效；structure 模式的 GPU 峰值采样与 v1.8 一样在 init 之后启动，未覆盖模型加载瞬时峰值。
+7. **实测环境**：GPU 数值是在 llama 18610 + 常驻表 worker 18621 + 桌面空闲占用 ~8.0–8.2 GB 下测的整卡峰值（13.6/12.1 GB），结构档自身增量约 4–5.5 GB；CPU 数值的 `gpu_peak_mem_mb` 仍按整卡采样（与结构档无关）；未做多文档并发/长文档稳定性测试。
 
 ---
 
